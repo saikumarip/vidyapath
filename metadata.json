@@ -1,6 +1,6 @@
 {
-  "name": "VidyaPath",
-  "description": "Student career and academic guidance portal covering After 10th, After Intermediate, courses, scholarships, entrance exams, previous papers, colleges, and personalized student dashboards.",
+  "name": "SKILLPRO AI",
+  "description": "SKILLPRO AI — Intelligent Recognition of Prior Learning (RPL) Assessment Platform for India's informal workforce (MSDE · SIH 2026 Problem Statement ID 26242).",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

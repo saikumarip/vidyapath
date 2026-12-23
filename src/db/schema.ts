@@ -306,3 +306,130 @@ export const quizAttemptsRelations = relations(quizAttempts, ({ one }) => ({
     references: [users.id],
   }),
 }));
+
+// =========================================================
+// SKILLPRO AI — RPL Assessment Platform Tables
+// =========================================================
+
+export const rplStandards = pgTable('rpl_standards', {
+  id: serial('id').primaryKey(),
+  code: text('code').notNull().unique(),
+  occupation: text('occupation').notNull().unique(),
+  category: text('category').notNull(), // 'technical' | 'non_technical'
+  title: text('title').notNull(),
+  nsqfLevel: text('nsqf_level').notNull(),
+  sector: text('sector').notNull(),
+  qpCode: text('qp_code').default('').notNull(),
+  description: text('description').default('').notNull(),
+  unitsJson: text('units_json').default('[]').notNull(),
+  commonTasksJson: text('common_tasks_json').default('[]').notNull(),
+  commonToolsJson: text('common_tools_json').default('[]').notNull(),
+  safetyChecksJson: text('safety_checks_json').default('[]').notNull(),
+  sampleQuestionsJson: text('sample_questions_json').default('{}').notNull(),
+  updatedBy: text('updated_by').default('system').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const rplWorkers = pgTable('rpl_workers', {
+  id: text('id').primaryKey(),
+  ownerUid: text('owner_uid').default('').notNull(),
+  candidateName: text('candidate_name').notNull(),
+  ageGroup: text('age_group').default('').notNull(),
+  phone: text('phone').default('').notNull(),
+  district: text('district').default('').notNull(),
+  occupation: text('occupation').notNull(),
+  occupationCustom: text('occupation_custom').default('').notNull(),
+  category: text('category').notNull(), // 'technical' | 'non_technical'
+  yearsExperience: integer('years_experience').default(1).notNull(),
+  language: text('language').default('en').notNull(), // 'en' | 'te' | 'hi'
+  workSummary: text('work_summary').default('').notNull(),
+  voiceTranscript: text('voice_transcript').default('').notNull(),
+  qaResponsesJson: text('qa_responses_json').default('[]').notNull(),
+  selectedTasksJson: text('selected_tasks_json').default('[]').notNull(),
+  selectedToolsJson: text('selected_tools_json').default('[]').notNull(),
+  safetyPracticesJson: text('safety_practices_json').default('[]').notNull(),
+  aiAnalysisJson: text('ai_analysis_json').default('').notNull(),
+  practicalChecklistJson: text('practical_checklist_json').default('[]').notNull(),
+  assessmentStatus: text('assessment_status').default('draft').notNull(),
+  assessorName: text('assessor_name').default('').notNull(),
+  assessorEmail: text('assessor_email').default('').notNull(),
+  assessorRemarks: text('assessor_remarks').default('').notNull(),
+  evidenceRequestNote: text('evidence_request_note').default('').notNull(),
+  reviewedAt: text('reviewed_at').default('').notNull(),
+  syncState: text('sync_state').default('synced').notNull(),
+  isSample: boolean('is_sample').default(false).notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const rplEvidence = pgTable('rpl_evidence', {
+  id: serial('id').primaryKey(),
+  clientId: text('client_id').default('').notNull(),
+  workerId: text('worker_id')
+    .references(() => rplWorkers.id, { onDelete: 'cascade' })
+    .notNull(),
+  criterionCode: text('criterion_code').default('GENERAL').notNull(),
+  label: text('label').notNull(),
+  evidenceType: text('evidence_type').default('photo').notNull(), // 'photo' | 'document' | 'certificate' | 'video' | 'audio'
+  fileName: text('file_name').notNull(),
+  mimeType: text('mime_type').default('').notNull(),
+  fileSizeBytes: integer('file_size_bytes').default(0).notNull(),
+  dataUrl: text('data_url').default('').notNull(),
+  aiObservation: text('ai_observation').default('').notNull(),
+  note: text('note').default('').notNull(),
+  capturedAt: text('captured_at').default('').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const rplAuditLogs = pgTable('rpl_audit_logs', {
+  id: serial('id').primaryKey(),
+  workerId: text('worker_id').default('').notNull(),
+  actorEmail: text('actor_email').default('system').notNull(),
+  actorRole: text('actor_role').default('system').notNull(),
+  action: text('action').notNull(),
+  details: text('details').default('').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const rplWorkersRelations = relations(rplWorkers, ({ many }) => ({
+  evidence: many(rplEvidence),
+}));
+
+export const rplEvidenceRelations = relations(rplEvidence, ({ one }) => ({
+  worker: one(rplWorkers, {
+    fields: [rplEvidence.workerId],
+    references: [rplWorkers.id],
+  }),
+}));
+
+export const rplCertificates = pgTable('rpl_certificates', {
+  id: serial('id').primaryKey(),
+  certificateNumber: text('certificate_number').notNull().unique(),
+  workerId: text('worker_id')
+    .references(() => rplWorkers.id, { onDelete: 'cascade' })
+    .notNull(),
+  workerName: text('worker_name').notNull(),
+  occupation: text('occupation').notNull(),
+  category: text('category').default('technical').notNull(),
+  title: text('title').notNull(),
+  competenciesJson: text('competencies_json').default('[]').notNull(),
+  nsqfLevel: text('nsqf_level').default('').notNull(),
+  qpCode: text('qp_code').default('').notNull(),
+  issuingOrganisation: text('issuing_organisation').default('SkillPro AI · MSDE Authorised Partner').notNull(),
+  issuingAuthority: text('issuing_authority').default('').notNull(),
+  recommendedByAssessor: text('recommended_by_assessor').default('').notNull(),
+  issuedByEmail: text('issued_by_email').default('').notNull(),
+  issueDate: text('issue_date').default('').notNull(),
+  verificationStatus: text('verification_status').default('recommended').notNull(), // 'recommended' | 'issued' | 'revoked'
+  remarks: text('remarks').default('').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const rplCertificatesRelations = relations(rplCertificates, ({ one }) => ({
+  worker: one(rplWorkers, {
+    fields: [rplCertificates.workerId],
+    references: [rplWorkers.id],
+  }),
+}));

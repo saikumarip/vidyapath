@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" fill="none">
+  <defs>
+    <linearGradient id="spNavy" x1="0" y1="0" x2="120" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1F3A"/>
+      <stop offset="100%" stop-color="#1E40AF"/>
+    </linearGradient>
+    <linearGradient id="spAccent" x1="28" y1="24" x2="94" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+  </defs>
+  <rect width="120" height="120" rx="28" fill="url(#spNavy)"/>
+  <!-- Skill achievement shield -->
+  <path d="M60 22L88 33V58C88 76.5 75.8 91.5 60 98C44.2 91.5 32 76.5 32 58V33L60 22Z" stroke="url(#spAccent)" stroke-width="6" stroke-linejoin="round" fill="#1D4ED8" fill-opacity="0.22"/>
+  <!-- Achievement check stroke -->
+  <path d="M46 61L56 71L75 49" stroke="#FFFFFF" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- AI sparkle star symbol -->
+  <path d="M84 22L86.4 28.6L93 31L86.4 33.4L84 40L81.6 33.4L75 31L81.6 28.6L84 22Z" fill="#38BDF8"/>
+</svg>

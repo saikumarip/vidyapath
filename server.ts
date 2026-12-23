@@ -4,121 +4,52 @@ dotenv.config();
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { Type } from '@google/genai';
-import { requireAdmin, requireAuth } from './src/middleware/auth.ts';
-import type { AuthRequest } from './src/middleware/auth.ts';
 import { getGeminiClient } from './src/lib/gemini.ts';
+import { adminAuth } from './src/lib/firebase-admin.ts';
 import {
-  createStudyGoal,
-  deleteBookmarkById,
-  deleteStudyGoalById,
-  getUserDashboardData,
-  isPrimaryAdminEmail,
-  recordPaperDownload,
-  recordQuizAttempt,
-  toggleBookmark,
-  updateStudyGoalStatus,
-  updateUserProfile,
-} from './src/db/users.ts';
+  addEvidenceRecord,
+  deleteEvidenceRecord,
+  deleteWorkerById,
+  ensureRplSeeded,
+  getAdminAnalytics,
+  getStandardByOccupation,
+  getWorkerById,
+  issueCertificate,
+  listCertificates,
+  listStandards,
+  listWorkers,
+  recommendCertificate,
+  recordAssessorDecision,
+  revokeCertificate,
+  saveWorkerRecord,
+  upsertStandard,
+  verifyCertificateByNumber,
+} from './src/db/rpl.ts';
 import {
-  createCustomQuiz,
-  createPlatformItem,
-  createStudyResource,
-  createSyllabusEntry,
-  createUploadedPaper,
-  deleteCustomQuiz,
-  deletePlatformItem,
-  deleteStudyResource,
-  deleteSyllabusEntry,
-  deleteUploadedPaper,
-  getAdminOverviewStats,
-  getStudyResourcePdf,
-  getUploadedPaperPdf,
-  listBoardsWithMeta,
-  listCustomQuizzes,
-  listPlatformItems,
-  listStudyResourcesMetadata,
-  listSyllabusEntries,
-  listUploadedPapersMetadata,
-  seedBoardCatalogData,
-  updateCustomQuiz,
-  updateStudyResource,
-  updateSyllabusEntry,
-  updateUploadedPaper,
-  updateUserRole,
-} from './src/db/platform.ts';
-import { BOARD_SYLLABUS_CATALOG, EDUCATION_BOARDS } from './src/data/boardsCatalog.ts';
-import { MULTI_BOARD_QUIZZES } from './src/data/quizzesCatalog.ts';
+  INITIAL_STANDARDS,
+  NON_TECHNICAL_OCCUPATIONS,
+  TECHNICAL_OCCUPATIONS,
+  findStandardForOccupation,
+  getOccupationCategory,
+  runLocalDemoAnalysis,
+} from './src/data/skillproCatalog.ts';
+import type {
+  AiAnalysisResult,
+  AssessmentStatus,
+  QualificationStandard,
+  WorkerLanguage,
+  WorkerRecord,
+} from './src/types/rpl.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-
-const MAX_PDF_BYTES = 5 * 1024 * 1024; // 5 MB
-
-function sanitizeHttpUrl(raw: unknown): string {
-  if (typeof raw !== 'string') return '';
-  const trimmed = raw.trim();
-  if (!trimmed) return '';
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-      return parsed.toString();
-    }
-    return '';
-  } catch {
-    return '';
-  }
-}
-
-function sanitizeFileName(raw: unknown, fallback = 'document.pdf'): string {
-  if (typeof raw !== 'string' || !raw.trim()) return fallback;
-  const cleaned = raw.trim().replace(/[^a-zA-Z0-9._-]/g, '_');
-  return cleaned.toLowerCase().endsWith('.pdf') ? cleaned : `${cleaned}.pdf`;
-}
-
-function formatFileSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function validateBase64Pdf(base64Raw: unknown): { base64: string; bytes: number } {
-  if (typeof base64Raw !== 'string' || !base64Raw.trim()) {
-    throw new Error('PDF file data is required.');
-  }
-  const normalized = base64Raw.replace(/^data:application\/pdf;base64,/i, '').trim();
-  const buffer = Buffer.from(normalized, 'base64');
-  if (buffer.length === 0 || buffer.length > MAX_PDF_BYTES) {
-    throw new Error('PDF file must be non-empty and under 5 MB.');
-  }
-  const magic = buffer.subarray(0, 5).toString('ascii');
-  if (magic !== '%PDF-') {
-    throw new Error('Uploaded file must be a valid PDF document.');
-  }
-  return { base64: buffer.toString('base64'), bytes: buffer.length };
-}
-
-function inferBoardCode(rawBoardCode: unknown, folderGroup: string, examName: string): string {
-  const valid = new Set(['AP_BOARD', 'CBSE', 'ICSE', 'ISC', 'ENTRANCE', 'EAPCET']);
-  if (typeof rawBoardCode === 'string' && valid.has(rawBoardCode)) {
-    return rawBoardCode === 'EAPCET' ? 'ENTRANCE' : rawBoardCode;
-  }
-  const upperExam = examName.toUpperCase();
-  if (folderGroup === 'CBSE' || upperExam.includes('CBSE')) return 'CBSE';
-  if (folderGroup === 'ICSE' || upperExam.includes('ICSE')) return 'ICSE';
-  if (folderGroup === 'ISC' || upperExam.includes('ISC')) return 'ISC';
-  if (folderGroup === 'Entrance Exams' || upperExam.includes('EAPCET') || upperExam.includes('EAMCET')) {
-    return 'ENTRANCE';
-  }
-  return 'AP_BOARD';
-}
 
 const aiRateBuckets = new Map<string, { count: number; resetAt: number }>();
 
 function checkAiRateLimit(ip: string): { allowed: boolean; retryAfterSec: number } {
   const now = Date.now();
   const windowMs = 60_000;
-  const maxRequests = 30;
+  const maxRequests = 40;
   const existing = aiRateBuckets.get(ip);
   if (!existing || existing.resetAt <= now) {
     aiRateBuckets.set(ip, { count: 1, resetAt: now + windowMs });
@@ -131,333 +62,135 @@ function checkAiRateLimit(ip: string): { allowed: boolean; retryAfterSec: number
   return { allowed: true, retryAfterSec: 0 };
 }
 
-function classifyGeminiError(error: any): { statusCode: number; message: string; retryable: boolean } {
-  const rawMessage = String(error?.message || error || '');
-  const numericStatus =
-    typeof error?.status === 'number'
-      ? error.status
-      : typeof error?.statusCode === 'number'
-        ? error.statusCode
-        : 0;
-
-  if (
-    rawMessage.includes('GEMINI_API_KEY is not configured') ||
-    rawMessage.includes('API_KEY_INVALID') ||
-    numericStatus === 401
-  ) {
-    return {
-      statusCode: 503,
-      message:
-        'Live AI generation requires GEMINI_API_KEY to be configured in Settings > Secrets on the server.',
-      retryable: false,
-    };
+async function resolveActor(req: express.Request): Promise<{ email: string; uid: string; role: string }> {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const token = authHeader.split('Bearer ')[1];
+    try {
+      const decoded = await adminAuth.verifyIdToken(token);
+      return {
+        email: decoded.email || 'verified-user',
+        uid: decoded.uid,
+        role: 'verified',
+      };
+    } catch {
+      // ignore invalid optional token
+    }
   }
-  if (numericStatus === 403 || rawMessage.includes('PERMISSION_DENIED')) {
-    return {
-      statusCode: 403,
-      message:
-        'AI API key permission was denied. Check GEMINI_API_KEY in Settings > Secrets.',
-      retryable: false,
-    };
-  }
-  if (numericStatus === 429 || rawMessage.includes('RESOURCE_EXHAUSTED') || rawMessage.includes('"code":429')) {
-    return {
-      statusCode: 429,
-      message: 'AI service rate limit reached temporarily. Please wait a moment and try again.',
-      retryable: true,
-    };
-  }
-  if (
-    numericStatus === 503 ||
-    rawMessage.includes('503') ||
-    rawMessage.includes('UNAVAILABLE') ||
-    rawMessage.includes('high demand') ||
-    rawMessage.includes('timed out')
-  ) {
-    return {
-      statusCode: 503,
-      message: 'AI provider is temporarily busy (503). Please retry in a few seconds.',
-      retryable: true,
-    };
-  }
-  if (numericStatus === 400) {
-    return {
-      statusCode: 400,
-      message: rawMessage || 'Invalid AI request parameters.',
-      retryable: false,
-    };
-  }
+  const roleHeader = typeof req.headers['x-skillpro-role'] === 'string' ? req.headers['x-skillpro-role'] : 'worker';
+  const safeRole = ['worker', 'assessor', 'admin'].includes(roleHeader) ? roleHeader : 'worker';
   return {
-    statusCode: numericStatus >= 400 && numericStatus < 600 ? numericStatus : 500,
-    message: rawMessage || 'Unable to reach the AI service right now.',
-    retryable: true,
+    email:
+      safeRole === 'admin'
+        ? 'admin-demo@skillpro.gov.in'
+        : safeRole === 'assessor'
+          ? 'assessor-demo@skillpro.gov.in'
+          : 'worker-self@skillpro.local',
+    uid: '',
+    role: safeRole,
   };
 }
 
-async function generateGeminiWithResilience<T>(
-  runner: (model: string) => Promise<T>,
-  timeoutMs = 18_000
-): Promise<T> {
-  const modelsToTry = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
-  let lastError: any;
-
-  for (let i = 0; i < modelsToTry.length; i++) {
-    const model = modelsToTry[i];
-    try {
-      const result = await Promise.race([
-        runner(model),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('AI request timed out (503)')), timeoutMs)
-        ),
-      ]);
-      return result;
-    } catch (err: any) {
-      lastError = err;
-      const classified = classifyGeminiError(err);
-      if (!classified.retryable || i === modelsToTry.length - 1) {
-        throw err;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 450 * (i + 1)));
-    }
-  }
-  throw lastError;
+function languageName(lang: WorkerLanguage): string {
+  if (lang === 'te') return 'Telugu';
+  if (lang === 'hi') return 'Hindi';
+  return 'English';
 }
 
-const EAPCET_BACKUP_QUESTION_BANK = [
-  {
-    stream: 'Engineering',
-    subject: 'Mathematics',
-    topic: 'Matrices & Determinants',
-    question: 'If A is a 3×3 matrix with |A| = 4, then what is |2A|?',
-    options: ['8', '16', '32', '64'],
-    answer: '32',
-    explanation: 'For an n×n matrix A, |kA| = kⁿ|A| = 2³ × 4 = 8 × 4 = 32.',
-  },
-  {
-    stream: 'Engineering',
-    subject: 'Mathematics',
-    topic: 'Complex Numbers',
-    question: 'What is the modulus of the complex number (3 + 4i) / (1 - 2i)?',
-    options: ['√5', '5', '√3', '25'],
-    answer: '√5',
-    explanation: '|z₁/z₂| = |3+4i| / |1-2i| = 5 / √5 = √5.',
-  },
-  {
-    stream: 'Engineering',
-    subject: 'Mathematics',
-    topic: 'Calculus — Limits',
-    question: 'Evaluate lim(x→0) [ (1 - cos 2x) / x² ]:',
-    options: ['0', '1', '2', '4'],
-    answer: '2',
-    explanation: '1 - cos 2x = 2 sin²x, so lim(x→0) 2(sin x / x)² = 2(1)² = 2.',
-  },
-  {
-    stream: 'Engineering',
-    subject: 'Mathematics',
-    topic: 'Vectors & 3D Geometry',
-    question: 'What is the angle between vectors a⃗ = i + j and b⃗ = j + k?',
-    options: ['30°', '45°', '60°', '90°'],
-    answer: '60°',
-    explanation: 'cos θ = (a⃗·b⃗)/(|a⃗||b⃗|) = 1 / (√2 × √2) = 1/2 ⇒ θ = 60°.',
-  },
-  {
-    stream: 'Engineering',
-    subject: 'Physics',
-    topic: 'Current Electricity',
-    question: 'Three 6 Ω resistors are connected in parallel. What is their equivalent resistance?',
-    options: ['18 Ω', '6 Ω', '2 Ω', '3 Ω'],
-    answer: '2 Ω',
-    explanation: '1/Req = 1/6 + 1/6 + 1/6 = 3/6 = 1/2 ⇒ Req = 2 Ω.',
-  },
-  {
-    stream: 'Engineering',
-    subject: 'Physics',
-    topic: 'Work, Energy & Power',
-    question: 'If the kinetic energy of a body increases by 300%, by what percentage does its linear momentum increase?',
-    options: ['50%', '100%', '150%', '200%'],
-    answer: '100%',
-    explanation: 'K₂ = 4K₁ ⇒ p₂ = √(2m·4K₁) = 2p₁, which is a 100% increase.',
-  },
-  {
-    stream: 'Engineering',
-    subject: 'Physics',
-    topic: 'Semiconductors',
-    question: 'In a full-wave rectifier operating at 50 Hz input AC frequency, what is the fundamental ripple frequency in the output?',
-    options: ['25 Hz', '50 Hz', '100 Hz', '200 Hz'],
-    answer: '100 Hz',
-    explanation: 'A full-wave rectifier produces two output pulses per AC cycle, so f_out = 2 × 50 Hz = 100 Hz.',
-  },
-  {
-    stream: 'Engineering',
-    subject: 'Chemistry',
-    topic: 'Chemical Equilibrium',
-    question: 'For N₂(g) + 3H₂(g) ⇌ 2NH₃(g), what is the relation between Kp and Kc?',
-    options: ['Kp = Kc(RT)²', 'Kp = Kc(RT)⁻²', 'Kp = Kc(RT)', 'Kp = Kc'],
-    answer: 'Kp = Kc(RT)⁻²',
-    explanation: 'Δn = 2 - (1 + 3) = -2; therefore Kp = Kc(RT)^Δn = Kc(RT)⁻².',
-  },
-  {
-    stream: 'Engineering',
-    subject: 'Chemistry',
-    topic: 'Atomic Structure',
-    question: 'How many radial nodes are present in a 3p orbital?',
-    options: ['0', '1', '2', '3'],
-    answer: '1',
-    explanation: 'Number of radial nodes = n - l - 1 = 3 - 1 - 1 = 1.',
-  },
-  {
-    stream: 'Agriculture & Pharmacy',
-    subject: 'Botany',
-    topic: 'Plant Growth Regulators',
-    question: 'Which phytohormone promotes apical dominance and rooting in stem cuttings?',
-    options: ['Gibberellin', 'Auxin (IAA)', 'Cytokinin', 'Abscisic acid'],
-    answer: 'Auxin (IAA)',
-    explanation: 'Auxins stimulate adventitious root initiation in cuttings and maintain apical dominance.',
-  },
-  {
-    stream: 'Agriculture & Pharmacy',
-    subject: 'Botany',
-    topic: 'Molecular Biology',
-    question: 'Which enzyme synthesizes an RNA primer during DNA replication?',
-    options: ['DNA Polymerase III', 'RNA Primase', 'DNA Helicase', 'DNA Ligase'],
-    answer: 'RNA Primase',
-    explanation: 'Primase synthesizes short RNA primers providing free 3′-OH ends for DNA polymerase.',
-  },
-  {
-    stream: 'Agriculture & Pharmacy',
-    subject: 'Zoology',
-    topic: 'Human Circulation',
-    question: 'Which heart chamber receives oxygenated blood directly from the pulmonary veins?',
-    options: ['Right atrium', 'Left atrium', 'Right ventricle', 'Left ventricle'],
-    answer: 'Left atrium',
-    explanation: 'Pulmonary veins carry oxygenated blood from lungs into the left atrium.',
-  },
-  {
-    stream: 'Agriculture & Pharmacy',
-    subject: 'Zoology',
-    topic: 'Endocrinology',
-    question: 'Deficiency of antidiuretic hormone (ADH / Vasopressin) leads to:',
-    options: ['Diabetes mellitus', 'Diabetes insipidus', 'Acromegaly', 'Cretinism'],
-    answer: 'Diabetes insipidus',
-    explanation: 'Hyposecretion of ADH reduces water reabsorption in collecting ducts, causing Diabetes insipidus.',
-  },
-  {
-    stream: 'Agriculture & Pharmacy',
-    subject: 'Physics',
-    topic: 'Ray Optics',
-    question: 'Total internal reflection occurs when light travels from:',
-    options: [
-      'Rarer to denser medium at any angle',
-      'Denser to rarer medium with i > critical angle',
-      'Denser to rarer medium with i < critical angle',
-      'Air to glass at 45°',
-    ],
-    answer: 'Denser to rarer medium with i > critical angle',
-    explanation: 'TIR requires light moving from higher to lower refractive index at angle of incidence exceeding critical angle.',
-  },
-  {
-    stream: 'Agriculture & Pharmacy',
-    subject: 'Chemistry',
-    topic: 'Solutions & Colligative Properties',
-    question: 'Which aqueous solution of equal molality (0.1 m) exhibits the highest boiling point elevation?',
-    options: ['Glucose', 'NaCl', 'CaCl₂', 'Al₂(SO₄)₃'],
-    answer: 'Al₂(SO₄)₃',
-    explanation: 'ΔTb = i·Kb·m. Al₂(SO₄)₃ dissociates into 5 ions (i ≈ 5), highest among the choices.',
-  },
-];
+function parseDataUrl(dataUrl: string): { mimeType: string; data: string } | null {
+  const match = /^data:([a-zA-Z0-9/+.-]+);base64,(.+)$/.exec(dataUrl.trim());
+  if (!match) return null;
+  const mime = match[1].toLowerCase();
+  const allowed = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'application/pdf'];
+  if (!allowed.includes(mime)) return null;
+  return { mimeType: mime === 'image/jpg' ? 'image/jpeg' : mime, data: match[2] };
+}
 
-function buildBackupQuizPayload(params: {
-  boardCode: string;
-  examName: string;
-  classLevel: string;
-  streamName: string;
-  subjectName: string;
-  chapterName: string;
-  difficulty: string;
-  questionCount: number;
-}) {
-  const { boardCode, examName, classLevel, streamName, subjectName, chapterName, difficulty, questionCount } = params;
-  const targetCount = Math.min(30, Math.max(5, Number(questionCount) || 5));
-  const upperBoard = boardCode.toUpperCase();
-  const isEapcet = upperBoard === 'EAPCET' || upperBoard === 'ENTRANCE' || examName.toUpperCase().includes('EAPCET');
+function localVoiceExtract(text: string, fallbackLang: WorkerLanguage) {
+  const lower = text.toLowerCase();
+  const allOccs = [...TECHNICAL_OCCUPATIONS, ...NON_TECHNICAL_OCCUPATIONS];
 
-  const pool: Array<{ topic: string; question: string; options: string[]; answer: string; explanation: string; score: number }> = [];
+  // Match direct or colloquial keywords in English / transliterated Hindi / Telugu
+  const synonymMap: Record<string, string[]> = {
+    Electrician: ['electric', 'wiring', 'wire', 'switch', 'fan', 'mcb', 'bijli', 'current', 'వైర్', 'ఫ్యాన్', 'కరెంట్', 'बिजली', 'तार', 'पंखा'],
+    Plumber: ['plumb', 'pipe', 'tap', 'leak', 'bathroom', 'water', 'nal', 'ప్లంబర్', 'పైప్', 'నీళ్లు', 'प्लंबर', 'पाइप', 'नल'],
+    Carpenter: ['carpent', 'wood', 'furniture', 'door', 'table', 'chair', 'lakdi', 'వడ్రంగి', 'చెక్క', 'బల్ల', 'बढ़ई', 'लकड़ी', 'दरवाजा'],
+    Mechanic: ['mechanic', 'bike', 'car', 'engine', 'garage', 'tyre', 'vehicle', 'auto', 'మెకానిక్', 'బైక్', 'కారు', 'मैकेनिक', 'गाड़ी', 'बाइक'],
+    Welder: ['weld', 'grill', 'gate', 'iron', 'steel', 'metal', 'వెల్డింగ్', 'ఇనుము', 'वेल्डिंग', 'लोहा'],
+    'Computer technician': ['computer', 'laptop', 'printer', 'wifi', 'windows', 'hardware', 'pc', 'కంప్యూటర్', 'ల్యాప్‌టాప్', 'कंप्यूटर', 'लैपटॉप'],
+    'Machine operator': ['machine', 'operator', 'factory', 'cnc', 'lathe', 'మెషిన్', 'ఫ్యాక్టరీ', 'मशीन', 'फैक्ट्री'],
+    'Construction worker': ['construct', 'mason', 'brick', 'cement', 'plaster', 'tile', 'building', 'మేస్త్రీ', 'ఇటుక', 'సిమెంట్', 'राजमिस्त्री', 'ईंट', 'सीमेंट'],
+    Tailor: ['tailor', 'stitch', 'sew', 'shirt', 'pant', 'blouse', 'dress', 'cloth', 'silai', 'టైలర్', 'కుట్ట', 'బట్టలు', 'दर्जी', 'सिलाई', 'कपड़े'],
+    Cook: ['cook', 'food', 'kitchen', 'curry', 'meal', 'cater', 'khana', 'tiffin', 'వంట', 'టిఫిన్', 'ఆహారం', 'खाना', 'रसोई', 'कुक'],
+    Farmer: ['farm', 'crop', 'soil', 'irrigat', 'paddy', 'rice', 'wheat', 'kisan', 'kheti', 'రైతు', 'వ్యవసాయ', 'పంట', 'किसान', 'खेती', 'फसल'],
+    Driver: ['drive', 'driver', 'taxi', 'cab', 'truck', 'van', 'bus', 'auto', 'gadi', 'డ్రైవర్', 'ఆటో', 'కారు', 'ड्राइवर', 'गाड़ी', 'चलाता'],
+    'Housekeeping worker': ['housekeep', 'clean', 'mop', 'sweep', 'maid', 'hotel', 'washroom', 'safai', 'శుభ్రం', 'ఇల్లు', 'सफाई', 'झाड़ू'],
+    Beautician: ['beauty', 'beautician', 'salon', 'parlour', 'parlor', 'facial', 'hair', 'makeup', 'wax', 'thread', 'బ్యూటీ', 'సెలూన్', 'ब्यूटी', 'सैलून'],
+    'Sales worker': ['sales', 'shop', 'store', 'sell', 'retail', 'billing', 'customer', 'dukan', 'దుకాణం', 'అమ్మకాలు', 'दुकान', 'सेल्स'],
+    'Care worker': ['care', 'elder', 'patient', 'baby', 'child', 'nurse', 'old', 'సంరక్షణ', 'వృద్ధ', 'देखभाल', 'बुजुर्ग', 'मरीज'],
+    'Office assistant': ['office', 'typing', 'excel', 'file', 'reception', 'clerk', 'data entry', 'ఆఫీస్', 'టైపింగ్', 'ऑफिस', 'टाइपिंग'],
+  };
 
-  if (isEapcet) {
-    const subjLower = subjectName.toLowerCase();
-    const streamLower = streamName.toLowerCase();
-    EAPCET_BACKUP_QUESTION_BANK.forEach((item) => {
-      let score = 1;
-      if (subjLower !== 'all subjects' && item.subject.toLowerCase().includes(subjLower)) score += 6;
-      if (streamLower.includes('agri') || streamLower.includes('bipc') || streamLower.includes('pharm')) {
-        if (item.stream === 'Agriculture & Pharmacy') score += 4;
-      } else if (item.stream === 'Engineering') {
-        score += 4;
-      }
-      pool.push({
-        topic: `${item.subject} — ${item.topic}`,
-        question: item.question,
-        options: item.options,
-        answer: item.answer,
-        explanation: item.explanation,
-        score,
-      });
-    });
-  }
-
-  MULTI_BOARD_QUIZZES.forEach((q) => {
-    let score = 0;
-    if (q.boardCode === boardCode) score += 5;
-    if (q.classLevel === classLevel) score += 3;
-    if (q.subjectName.toLowerCase().includes(subjectName.toLowerCase())) score += 4;
-    if (q.streamName.toLowerCase().includes(streamName.toLowerCase())) score += 2;
-    q.questions.forEach((item) => {
-      pool.push({
-        topic: item.topic || q.subjectName,
-        question: item.question,
-        options: item.options,
-        answer: item.answer,
-        explanation: item.explanation,
-        score,
-      });
-    });
-  });
-
-  pool.sort((a, b) => b.score - a.score);
-  const deduped: typeof pool = [];
-  const seen = new Set<string>();
-  for (const q of pool) {
-    if (!seen.has(q.question)) {
-      seen.add(q.question);
-      deduped.push(q);
+  let matchedOccupation = '';
+  for (const occ of allOccs) {
+    if (lower.includes(occ.toLowerCase())) {
+      matchedOccupation = occ;
+      break;
     }
-    if (deduped.length >= targetCount) break;
+    const keys = synonymMap[occ] || [];
+    if (keys.some((k) => lower.includes(k))) {
+      matchedOccupation = occ;
+      break;
+    }
   }
 
-  const questions = deduped.map((q, idx) => ({
-    qNumber: idx + 1,
-    topic: q.topic,
-    question: q.question,
-    options: q.options,
-    answer: q.answer,
-    explanation: q.explanation,
-  }));
+  // Extract years of experience (digits or English number words)
+  let years = 0;
+  const digitMatch = /(\d{1,2})\s*(year|yr|years|yrs|saal|సంవత్సర|साल|वर्ष)/i.exec(text);
+  if (digitMatch) {
+    years = Math.min(50, Math.max(1, parseInt(digitMatch[1], 10)));
+  } else {
+    const wordMap: Record<string, number> = {
+      one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
+      eleven: 11, twelve: 12, fifteen: 15, twenty: 20,
+      ek: 1, do: 2, teen: 3, char: 4, paanch: 5, panch: 5, chhe: 6, saat: 7, aath: 8, das: 10,
+      एक: 1, दो: 2, तीन: 3, चार: 4, पाँच: 5, पांच: 5, छह: 6, सात: 7, आठ: 8, दस: 10,
+      ఒక: 1, రెండు: 2, మూడు: 3, నాలుగు: 4, ఐదు: 5, ఆరు: 6, ఏడు: 7, ఎనిమిది: 8, పది: 10,
+    };
+    for (const [word, val] of Object.entries(wordMap)) {
+      const rx = new RegExp(`\\b${word}\\b|${word}`, 'i');
+      if (rx.test(lower)) {
+        years = val;
+        break;
+      }
+    }
+  }
 
-  const labelExam = isEapcet ? examName || 'AP & TG EAPCET' : boardCode;
+  const nameMatch = /(?:my name is|i am called|name is|मेरा नाम|నా పేరు)\s+([A-Za-z\u0900-\u097F\u0C00-\u0C7F]+(?:\s+[A-Za-z\u0900-\u097F\u0C00-\u0C7F]+)?)/i.exec(text);
+  const candidateName = nameMatch ? nameMatch[1].trim() : '';
+
+  const occFinal = matchedOccupation || 'General worker';
+  const category = getOccupationCategory(occFinal);
+
   return {
-    id: `backup-quiz-${Date.now()}`,
-    boardCode: isEapcet ? 'EAPCET' : boardCode,
-    boardName: isEapcet ? `${labelExam} Practice` : boardCode,
-    classLevel: isEapcet ? 'Entrance' : classLevel,
-    streamName,
-    subjectName,
-    chapterName: chapterName || 'Mixed High-Yield Topics',
-    title: `${labelExam} ${subjectName} — Backup Question Bank (${questions.length} Qs)`,
-    description: `Curated ${labelExam} (${streamName}) backup practice bank for ${subjectName} (${chapterName || 'Full Syllabus'}).`,
-    sourceType: 'Backup Question Bank',
-    difficulty: difficulty || 'Standard',
-    durationMinutes: Math.max(8, questions.length * 2),
-    questions,
+    mode: 'demo_fallback' as const,
+    notice: 'Demonstration Mode: Used offline voice keyword matching because live AI was unavailable.',
+    candidateName,
+    occupation: occFinal,
+    category,
+    yearsExperience: years || 2,
+    language: fallbackLang,
+    skillsDetected: text
+      .split(/[,.;]|and|और|మరియు/i)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 3 && s.length < 60)
+      .slice(0, 4),
+    simpleReply:
+      fallbackLang === 'te'
+        ? `ధన్యవాదాలు! మీరు ${occFinal} పనిలో ${years || 2} సంవత్సరాల అనుభవం కలిగి ఉన్నారని నమోదు చేశాము.`
+        : fallbackLang === 'hi'
+          ? `धन्यवाद! हमने समझा कि आप ${occFinal} का काम ${years || 2} साल से कर रहे हैं।`
+          : `Thank you! I understood you have ${years || 2} year(s) of experience as a ${occFinal}.`,
   };
 }
 
@@ -465,1446 +198,846 @@ async function startServer() {
   const app = express();
   const port = Number(process.env.PORT) || 3000;
 
-  app.use(express.json({ limit: '10mb' }));
+  app.use(express.json({ limit: '15mb' }));
 
-  // Idempotent seed for education boards, classes, streams, sessions, subjects
-  await seedBoardCatalogData();
+  // Ensure initial standards & realistic sample records exist in PostgreSQL
+  ensureRplSeeded().catch((err) => {
+    console.error('Initial RPL seed error (will retry on request):', err?.message || err);
+  });
 
   app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok' });
+    res.json({ status: 'ok', app: 'SKILLPRO AI', aiConfigured: Boolean(process.env.GEMINI_API_KEY) });
   });
 
   // =========================================================
-  // AI Education & Multi-Board Study Assistant (Server-Side @google/genai)
+  // Standards (NSQF Qualification Packs)
   // =========================================================
-  app.post('/api/ai/assistant', async (req, res) => {
-    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
-    const rate = checkAiRateLimit(clientIp);
-    if (!rate.allowed) {
-      return res.status(429).json({
-        error: `Too many AI requests. Please wait ${rate.retryAfterSec} seconds and try again.`,
-        retryable: true,
-      });
-    }
-
+  app.get('/api/rpl/standards', async (_req, res) => {
     try {
-      const { messages, studentContext } = req.body || {};
-      if (!Array.isArray(messages) || messages.length === 0) {
-        return res.status(400).json({ error: 'Please enter a question for the AI Assistant.' });
+      const standards = await listStandards();
+      res.json({ standards });
+    } catch (err: any) {
+      console.error('GET /api/rpl/standards error:', err);
+      res.status(500).json({ error: 'Unable to load NSQF standards.', fallbackStandards: INITIAL_STANDARDS });
+    }
+  });
+
+  app.put('/api/rpl/standards/:code', async (req, res) => {
+    try {
+      const actor = await resolveActor(req);
+      const body = req.body as QualificationStandard;
+      if (!body || !body.occupation || !body.title || !body.nsqfLevel) {
+        return res.status(400).json({ error: 'Occupation, title, and NSQF level are required.' });
       }
+      const saved = await upsertStandard({ ...body, code: req.params.code || body.code }, actor.email);
+      res.json({ standard: saved });
+    } catch (err: any) {
+      console.error('PUT /api/rpl/standards error:', err);
+      res.status(500).json({ error: err?.message || 'Unable to save NSQF standard.' });
+    }
+  });
 
-      const cleanTurns = messages
-        .slice(-16)
-        .filter(
-          (m: any) =>
-            m &&
-            (m.role === 'user' || m.role === 'model') &&
-            typeof m.text === 'string' &&
-            m.text.trim().length > 0
-        )
-        .map((m: any) => ({
-          role: m.role as 'user' | 'model',
-          parts: [{ text: m.text.trim().slice(0, 2800) }],
-        }));
+  // =========================================================
+  // Workers & Evidence
+  // =========================================================
+  app.get('/api/rpl/workers', async (_req, res) => {
+    try {
+      const workers = await listWorkers();
+      res.json({ workers });
+    } catch (err: any) {
+      console.error('GET /api/rpl/workers error:', err);
+      res.status(500).json({ error: 'Unable to load worker records.' });
+    }
+  });
 
-      if (cleanTurns.length === 0 || cleanTurns[cleanTurns.length - 1].role !== 'user') {
-        return res.status(400).json({ error: 'Invalid conversation turn.' });
+  app.get('/api/rpl/workers/:id', async (req, res) => {
+    try {
+      const worker = await getWorkerById(req.params.id);
+      if (!worker) return res.status(404).json({ error: 'Worker record not found.' });
+      res.json({ worker });
+    } catch (err: any) {
+      console.error('GET /api/rpl/workers/:id error:', err);
+      res.status(500).json({ error: 'Unable to load worker record.' });
+    }
+  });
+
+  app.post('/api/rpl/workers', async (req, res) => {
+    try {
+      const actor = await resolveActor(req);
+      const payload = req.body as WorkerRecord;
+      if (!payload || !payload.candidateName || !payload.occupation) {
+        return res.status(400).json({ error: 'Please provide your name and occupation.' });
       }
-
-      const contextLines: string[] = [];
-      if (studentContext && typeof studentContext === 'object') {
-        if (typeof studentContext.boardCode === 'string' && studentContext.boardCode) {
-          contextLines.push(`Selected Education Board / Exam: ${studentContext.boardCode.slice(0, 40)}`);
-        }
-        if (typeof studentContext.examName === 'string' && studentContext.examName) {
-          contextLines.push(`Target Entrance Exam: ${studentContext.examName.slice(0, 60)}`);
-        }
-        if (typeof studentContext.classLevel === 'string' && studentContext.classLevel) {
-          contextLines.push(`Class Level: ${studentContext.classLevel.slice(0, 30)}`);
-        }
-        if (typeof studentContext.subject === 'string' && studentContext.subject) {
-          contextLines.push(`Focus Subject: ${studentContext.subject.slice(0, 80)}`);
-        }
-        if (typeof studentContext.studyMode === 'string' && studentContext.studyMode) {
-          contextLines.push(`Requested Study Mode: ${studentContext.studyMode.slice(0, 60)}`);
-        }
-        if (typeof studentContext.educationStage === 'string' && studentContext.educationStage) {
-          contextLines.push(`Student Stage: ${studentContext.educationStage.slice(0, 60)}`);
-        }
-        if (typeof studentContext.preferredStream === 'string' && studentContext.preferredStream) {
-          contextLines.push(`Stream Interest: ${studentContext.preferredStream.slice(0, 80)}`);
-        }
-        if (typeof studentContext.targetExam === 'string' && studentContext.targetExam) {
-          contextLines.push(`Target Exam: ${studentContext.targetExam.slice(0, 80)}`);
-        }
-        if (typeof studentContext.stateName === 'string' && studentContext.stateName) {
-          contextLines.push(`State: ${studentContext.stateName.slice(0, 60)}`);
-        }
-      }
-
-      const systemInstruction = [
-        'You are the VidyaPath Multi-Board & Entrance AI Education Assistant supporting Indian students across Andhra Pradesh State Board (SSC, Intermediate, AP POLYCET), CBSE (Class 10, 11, 12), ICSE (Class 10), ISC (Class 11, 12), and competitive exams including AP EAPCET (APSCHE) & TG EAPCET / TS EAMCET (TGCHE), JEE Main, NEET UG, and CUET.',
-        'Capabilities you must deliver cleanly:',
-        '1. Explain questions from official previous-year or sample question papers (including AP EAPCET, TG EAPCET, CBSE, ICSE, ISC, AP SSC/Inter/POLYCET) step by step with formulas and shortcuts.',
-        '2. Explain difficult chapters clearly and create structured chapter-wise revision notes with formulas and key definitions.',
-        '3. Generate practice questions when requested — ALWAYS prefix any practice question you generate with a clear heading: "[AI-Generated Practice Question — Not an Official Exam Paper]" so students strictly distinguish AI practice material from official previous-year papers.',
-        '4. Know EAPCET exam structure accurately: 160 MCQs in 3 hours (+1 mark, no negative marking) — Engineering: Mathematics (80), Physics (40), Chemistry (40); Agriculture & Pharmacy: Botany (40), Zoology (40), Physics (40), Chemistry (40). Official portals: cets.apsche.ap.gov.in (AP EAPCET) and eapcet.tgche.ac.in (TG EAPCET).',
-        '5. Recommend relevant previous-year papers on StudentPath honestly (never invent unverified external links or claim unavailable years exist — e.g., AP EAPCET 2016 Eng, AP 2016-2024 BiPC, and TG EAPCET BiPC direct PDFs are not hosted externally).',
-        contextLines.length > 0 ? `Active Student & Study Context:\n${contextLines.join('\n')}` : '',
-      ]
-        .filter(Boolean)
-        .join('\n\n');
-
-      const ai = getGeminiClient();
-      const response = await generateGeminiWithResilience((model) =>
-        ai.models.generateContent({
-          model,
-          contents: cleanTurns,
-          config: {
-            systemInstruction,
-          },
-        })
+      const id = payload.id || `RPL-${payload.occupation.slice(0, 3).toUpperCase()}-${Date.now().toString().slice(-4)}`;
+      const saved = await saveWorkerRecord(
+        {
+          ...payload,
+          id,
+          ownerUid: actor.uid || payload.ownerUid || '',
+          category: payload.category || getOccupationCategory(payload.occupation),
+        },
+        actor.email
       );
+      res.status(201).json({ worker: saved });
+    } catch (err: any) {
+      console.error('POST /api/rpl/workers error:', err);
+      res.status(500).json({ error: 'Unable to save worker profile.' });
+    }
+  });
 
-      const replyText = (response.text || '').trim();
-      if (!replyText) {
-        return res.status(502).json({ error: 'The AI Assistant returned an empty response. Please try again.' });
+  app.put('/api/rpl/workers/:id', async (req, res) => {
+    try {
+      const actor = await resolveActor(req);
+      const payload = req.body as WorkerRecord;
+      const saved = await saveWorkerRecord({ ...payload, id: req.params.id }, actor.email);
+      res.json({ worker: saved });
+    } catch (err: any) {
+      console.error('PUT /api/rpl/workers/:id error:', err);
+      res.status(500).json({ error: 'Unable to update worker profile.' });
+    }
+  });
+
+  app.delete('/api/rpl/workers/:id', async (req, res) => {
+    try {
+      const actor = await resolveActor(req);
+      await deleteWorkerById(req.params.id, actor.email);
+      res.json({ ok: true });
+    } catch (err: any) {
+      console.error('DELETE /api/rpl/workers/:id error:', err);
+      res.status(500).json({ error: 'Unable to delete worker record.' });
+    }
+  });
+
+  app.post('/api/rpl/workers/:id/evidence', async (req, res) => {
+    try {
+      const worker = await getWorkerById(req.params.id);
+      if (!worker) return res.status(404).json({ error: 'Worker record not found.' });
+      const { id, criterionCode, label, type, fileName, mimeType, fileSizeBytes, dataUrl, note, aiObservation, capturedAt } = req.body || {};
+      if (!label || !fileName) {
+        return res.status(400).json({ error: 'Evidence title and file name are required.' });
       }
-
-      res.json({ reply: replyText });
-    } catch (error: any) {
-      console.error('AI Assistant error:', error);
-      const classified = classifyGeminiError(error);
-      res.status(classified.statusCode).json({
-        error: classified.message,
-        retryable: classified.retryable,
+      const evidence = await addEvidenceRecord(req.params.id, {
+        id: id || `ev-${Date.now()}`,
+        criterionCode: criterionCode || 'GENERAL',
+        label: String(label),
+        type: type || 'photo',
+        fileName: String(fileName),
+        mimeType: mimeType || '',
+        fileSizeBytes: Number(fileSizeBytes) || 0,
+        dataUrl: typeof dataUrl === 'string' ? dataUrl : '',
+        note: typeof note === 'string' ? note : '',
+        aiObservation: typeof aiObservation === 'string' ? aiObservation : '',
+        capturedAt: capturedAt || new Date().toLocaleDateString('en-IN'),
       });
+      res.status(201).json({ evidence });
+    } catch (err: any) {
+      console.error('POST /api/rpl/workers/:id/evidence error:', err);
+      res.status(500).json({ error: 'Unable to save evidence item.' });
+    }
+  });
+
+  app.delete('/api/rpl/workers/:id/evidence/:evidenceDbId', async (req, res) => {
+    try {
+      const dbId = Number(req.params.evidenceDbId);
+      if (!Number.isInteger(dbId) || dbId <= 0) {
+        return res.status(400).json({ error: 'Invalid evidence ID.' });
+      }
+      await deleteEvidenceRecord(req.params.id, dbId);
+      res.json({ ok: true });
+    } catch (err: any) {
+      console.error('DELETE evidence error:', err);
+      res.status(500).json({ error: 'Unable to remove evidence.' });
     }
   });
 
   // =========================================================
-  // AI Structured Quiz Generator (Strictly Tagged AI-Generated Practice + Resilient Fallback)
+  // Human Assessor Final Verification (NEVER auto-called by AI)
   // =========================================================
-  app.post('/api/ai/generate-quiz', async (req, res) => {
-    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
-    const rate = checkAiRateLimit(clientIp);
-    if (!rate.allowed) {
-      return res.status(429).json({
-        error: `Too many quiz generation requests. Please wait ${rate.retryAfterSec} seconds.`,
-        retryable: true,
+  app.post('/api/rpl/workers/:id/assessor-decision', async (req, res) => {
+    try {
+      const actor = await resolveActor(req);
+      const { decision, assessorName, assessorRemarks, evidenceRequestNote, checklist } = req.body || {};
+      const allowedDecisions: AssessmentStatus[] = [
+        'under_review',
+        'evidence_requested',
+        'approved',
+        'bridge_training',
+        'rejected',
+      ];
+      if (!allowedDecisions.includes(decision)) {
+        return res.status(400).json({ error: 'Invalid assessor decision.' });
+      }
+      if (!assessorName || typeof assessorName !== 'string' || !assessorName.trim()) {
+        return res.status(400).json({ error: 'Please enter the authorised assessor name.' });
+      }
+      const updated = await recordAssessorDecision({
+        workerId: req.params.id,
+        decision,
+        assessorName: assessorName.trim(),
+        assessorEmail: actor.email,
+        assessorRemarks: typeof assessorRemarks === 'string' ? assessorRemarks : '',
+        evidenceRequestNote: typeof evidenceRequestNote === 'string' ? evidenceRequestNote : '',
+        checklist: Array.isArray(checklist) ? checklist : [],
       });
+      if (!updated) return res.status(404).json({ error: 'Worker record not found.' });
+      res.json({ worker: updated });
+    } catch (err: any) {
+      console.error('POST assessor decision error:', err);
+      res.status(500).json({ error: 'Unable to save assessor decision.' });
+    }
+  });
+
+  // =========================================================
+  // Admin Dashboard Analytics
+  // =========================================================
+  app.get('/api/rpl/admin/stats', async (_req, res) => {
+    try {
+      const data = await getAdminAnalytics();
+      res.json(data);
+    } catch (err: any) {
+      console.error('GET /api/rpl/admin/stats error:', err);
+      res.status(500).json({ error: 'Unable to load analytics.' });
+    }
+  });
+
+  // =========================================================
+  // Certificates & Public Verification (STRICTLY SEPARATED FROM AI REPORTS)
+  // =========================================================
+  app.get('/api/rpl/certificates', async (req, res) => {
+    try {
+      const workerId = typeof req.query.workerId === 'string' && req.query.workerId.trim()
+        ? req.query.workerId.trim()
+        : undefined;
+      const certificates = await listCertificates(workerId);
+      res.json({ certificates });
+    } catch (err: any) {
+      console.error('GET /api/rpl/certificates error:', err);
+      res.status(500).json({ error: 'Unable to load certificates.' });
+    }
+  });
+
+  app.get('/api/rpl/certificates/verify/:certNumber', async (req, res) => {
+    try {
+      const cert = await verifyCertificateByNumber(req.params.certNumber || '');
+      if (!cert) {
+        return res.status(404).json({
+          valid: false,
+          message: 'Certificate number not found, pending issuance, or revoked.',
+        });
+      }
+      return res.json({ valid: true, certificate: cert });
+    } catch (err: any) {
+      console.error('GET /api/rpl/certificates/verify error:', err);
+      return res.status(500).json({ valid: false, message: 'Unable to verify certificate right now.' });
+    }
+  });
+
+  app.post('/api/rpl/certificates/recommend', async (req, res) => {
+    try {
+      const actor = await resolveActor(req);
+      const declaredRole = typeof req.headers['x-skillpro-role'] === 'string' ? req.headers['x-skillpro-role'] : actor.role;
+      if (declaredRole === 'worker' || actor.role === 'worker') {
+        return res.status(403).json({ error: 'Only authorised assessors or issuing admins may recommend certification.' });
+      }
+      const { workerId, assessorName, remarks } = req.body || {};
+      if (!workerId || typeof workerId !== 'string' || !assessorName || typeof assessorName !== 'string' || !assessorName.trim()) {
+        return res.status(400).json({ error: 'Worker ID and assessor name are required.' });
+      }
+      const certificate = await recommendCertificate({
+        workerId: workerId.trim(),
+        assessorName: assessorName.trim(),
+        actorEmail: actor.email,
+        remarks: typeof remarks === 'string' ? remarks : undefined,
+      });
+      res.status(201).json({ certificate });
+    } catch (err: any) {
+      console.error('POST /api/rpl/certificates/recommend error:', err);
+      res.status(400).json({ error: err?.message || 'Unable to submit recommendation.' });
+    }
+  });
+
+  app.post('/api/rpl/certificates/issue', async (req, res) => {
+    try {
+      const actor = await resolveActor(req);
+      const declaredRole = typeof req.headers['x-skillpro-role'] === 'string' ? req.headers['x-skillpro-role'] : actor.role;
+      if (declaredRole !== 'admin') {
+        return res.status(403).json({
+          error: 'Only authorised issuing personnel (Admin) can officially issue certificates.',
+        });
+      }
+      const { workerId, issuingAuthority, issuingOrganisation, nsqfLevel, remarks } = req.body || {};
+      if (!workerId || typeof workerId !== 'string' || !issuingAuthority || typeof issuingAuthority !== 'string' || !issuingAuthority.trim()) {
+        return res.status(400).json({ error: 'Worker ID and issuing authority name are required.' });
+      }
+      const certificate = await issueCertificate({
+        workerId: workerId.trim(),
+        issuingAuthority: issuingAuthority.trim(),
+        issuingOrganisation: typeof issuingOrganisation === 'string' ? issuingOrganisation : undefined,
+        nsqfLevel: typeof nsqfLevel === 'string' ? nsqfLevel : undefined,
+        issuedByEmail: actor.email,
+        remarks: typeof remarks === 'string' ? remarks : undefined,
+      });
+      res.status(201).json({ certificate });
+    } catch (err: any) {
+      console.error('POST /api/rpl/certificates/issue error:', err);
+      res.status(400).json({ error: err?.message || 'Unable to issue certificate.' });
+    }
+  });
+
+  app.post('/api/rpl/certificates/:certNumber/revoke', async (req, res) => {
+    try {
+      const actor = await resolveActor(req);
+      const declaredRole = typeof req.headers['x-skillpro-role'] === 'string' ? req.headers['x-skillpro-role'] : actor.role;
+      if (declaredRole !== 'admin') {
+        return res.status(403).json({
+          error: 'Only authorised issuing personnel (Admin) can revoke certificates.',
+        });
+      }
+      const updated = await revokeCertificate(req.params.certNumber || '', actor.email);
+      if (!updated) {
+        return res.status(404).json({ error: 'Certificate not found.' });
+      }
+      res.json({ certificate: updated });
+    } catch (err: any) {
+      console.error('POST /api/rpl/certificates/revoke error:', err);
+      res.status(500).json({ error: 'Unable to revoke certificate.' });
+    }
+  });
+
+  // =========================================================
+  // AI Endpoint 1: Voice-First Auto Extraction
+  // ("I have been doing tailoring work for five years")
+  // =========================================================
+  app.post('/api/rpl/ai/voice-extract', async (req, res) => {
+    const rate = checkAiRateLimit(req.ip || 'unknown');
+    if (!rate.allowed) {
+      return res.status(429).json({ error: `Please wait ${rate.retryAfterSec}s before trying again.` });
     }
 
-    const {
-      boardCode = 'CBSE',
-      examName = '',
-      classLevel = '10th',
-      streamName = 'General',
-      subjectName = 'Mathematics',
-      chapterName = 'Full Syllabus',
-      difficulty = 'Standard',
-      questionCount = 5,
-      requireLiveAi = false,
-    } = req.body || {};
-
-    const safeCount = Math.min(30, Math.max(3, Number(questionCount) || 5));
-    const safeBoard = String(boardCode).slice(0, 30);
-    const safeExamName = String(examName || '').slice(0, 60);
-    const safeClass = String(classLevel).slice(0, 20);
-    const safeStream = String(streamName).slice(0, 60);
-    const safeSubject = String(subjectName).slice(0, 80);
-    const safeChapter = String(chapterName || 'Full Syllabus').slice(0, 120);
-    const safeDifficulty = String(difficulty || 'Standard').slice(0, 30);
-    const isEapcet =
-      safeBoard === 'EAPCET' ||
-      safeBoard === 'ENTRANCE' ||
-      safeExamName.toUpperCase().includes('EAPCET') ||
-      safeExamName.toUpperCase().includes('EAMCET');
+    const { transcript, language = 'en' } = req.body || {};
+    const safeLang: WorkerLanguage = language === 'te' || language === 'hi' ? language : 'en';
+    if (!transcript || typeof transcript !== 'string' || !transcript.trim()) {
+      return res.status(400).json({ error: 'Please speak or type a short sentence about your work.' });
+    }
 
     try {
-      const prompt = [
-        isEapcet
-          ? `Create ${safeCount} original, syllabus-aligned multiple-choice practice questions modeled on ${safeExamName || 'AP & TG EAPCET'} (${safeStream} stream).`
-          : `Create ${safeCount} original, board-syllabus-aligned multiple-choice practice questions for an Indian school student.`,
-        isEapcet ? `Entrance Exam: ${safeExamName || 'AP EAPCET / TG EAPCET'}` : `Education Board: ${safeBoard}`,
-        `Class / Level: ${safeClass}`,
-        `Stream: ${safeStream}`,
-        `Subject: ${safeSubject}`,
-        `Chapter / Focus Topic: ${safeChapter}`,
-        `Difficulty Level: ${safeDifficulty}`,
-        `Rules:`,
-        `- Every question must have exactly 4 distinct options.`,
-        `- The 'answer' string MUST match one of the 4 strings in 'options' character-for-character.`,
-        `- Include a concise step-by-step explanation for every question (with formulas/shortcuts where relevant).`,
-        isEapcet
-          ? `- Align depth and speed-solving style strictly to ${safeExamName || 'AP & TG EAPCET'} Intermediate MPC/BiPC syllabus (+1 mark, 4 choices).`
-          : `- Align notation, SI units, and curriculum depth strictly to ${safeBoard} Class ${safeClass}.`,
-      ].join('\n');
+      if (!process.env.GEMINI_API_KEY) {
+        return res.json(localVoiceExtract(transcript, safeLang));
+      }
 
       const ai = getGeminiClient();
-      const response = await generateGeminiWithResilience(
-        (model) =>
-          ai.models.generateContent({
-            model,
-            contents: prompt,
-            config: {
-              systemInstruction:
-                'You are an expert Indian curriculum and entrance exam designer creating original AI-generated practice MCQs strictly aligned to AP State Board, CBSE, ICSE, ISC, AP EAPCET, and TG EAPCET syllabi.',
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  title: { type: Type.STRING },
-                  description: { type: Type.STRING },
-                  questions: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        qNumber: { type: Type.INTEGER },
-                        topic: { type: Type.STRING },
-                        question: { type: Type.STRING },
-                        options: {
-                          type: Type.ARRAY,
-                          items: { type: Type.STRING },
-                        },
-                        answer: { type: Type.STRING },
-                        explanation: { type: Type.STRING },
-                      },
-                      required: ['qNumber', 'question', 'options', 'answer', 'explanation'],
-                    },
-                  },
-                },
-                required: ['title', 'description', 'questions'],
-              },
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        store: false,
+        system_instruction: [
+          'You help informal-sector workers in India register on SKILLPRO AI using minimal voice input.',
+          'They may speak English, Telugu, or Hindi (or mixed).',
+          `Known technical occupations: ${TECHNICAL_OCCUPATIONS.join(', ')}.`,
+          `Known non-technical occupations: ${NON_TECHNICAL_OCCUPATIONS.join(', ')}.`,
+          'Pick the closest known occupation if it matches, otherwise return a clear short occupation name in English.',
+          'Extract years of experience as a number (default 1 if not stated, never fabricate high numbers).',
+          `Write simpleReply in very easy, warm ${languageName(safeLang)} confirming what you understood without technical words.`,
+        ].join('\n'),
+        input: `Worker said: "${transcript.trim().slice(0, 1200)}"`,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              candidateName: { type: 'string' },
+              occupation: { type: 'string' },
+              category: { type: 'string', enum: ['technical', 'non_technical'] },
+              yearsExperience: { type: 'integer' },
+              skillsDetected: { type: 'array', items: { type: 'string' } },
+              simpleReply: { type: 'string' },
             },
-          }),
-        safeCount >= 15 ? 30_000 : 22_000
-      );
-
-      const parsed = JSON.parse((response.text || '{}').trim());
-      if (!Array.isArray(parsed.questions) || parsed.questions.length === 0) {
-        throw new Error('AI returned an empty question list (503).');
-      }
-
-      const boardDisplayMap: Record<string, string> = {
-        AP_BOARD: 'AP State Board',
-        CBSE: 'CBSE Board',
-        ICSE: 'ICSE Board',
-        ISC: 'ISC Board',
-        EAPCET: safeExamName || 'AP & TG EAPCET',
-        ENTRANCE: safeExamName || 'AP & TG EAPCET',
-      };
-
-      const sanitizedQuestions = parsed.questions.map((q: any, idx: number) => {
-        const opts =
-          Array.isArray(q.options) && q.options.length >= 2
-            ? q.options.slice(0, 4).map((o: any) => String(o))
-            : ['Option A', 'Option B', 'Option C', 'Option D'];
-        const rawAns = String(q.answer || opts[0]);
-        const validAns = opts.includes(rawAns) ? rawAns : opts[0];
-        return {
-          qNumber: idx + 1,
-          topic: typeof q.topic === 'string' && q.topic ? q.topic : safeChapter,
-          question: String(q.question || ''),
-          options: opts,
-          answer: validAns,
-          explanation: String(q.explanation || 'Review the corresponding syllabus concept.'),
-        };
+            required: ['occupation', 'category', 'yearsExperience', 'skillsDetected', 'simpleReply'],
+          },
+        },
+        generation_config: { thinking_level: 'low' },
       });
 
-      const quiz = {
-        id: `ai-quiz-${Date.now()}`,
-        boardCode: isEapcet ? 'EAPCET' : safeBoard,
-        boardName: boardDisplayMap[safeBoard] || safeExamName || safeBoard,
-        classLevel: isEapcet ? 'Entrance' : safeClass,
-        streamName: safeStream,
-        subjectName: safeSubject,
-        chapterName: safeChapter,
-        title: String(
-          parsed.title ||
-            (isEapcet
-              ? `${safeExamName || 'EAPCET'} ${safeSubject} AI Practice (${safeChapter})`
-              : `${safeBoard} Class ${safeClass} ${safeSubject} AI Practice Quiz`)
-        ),
-        description: String(
-          parsed.description ||
-            `AI-Generated Practice Quiz aligned with ${isEapcet ? safeExamName || 'AP & TG EAPCET' : `${safeBoard} Class ${safeClass}`} ${safeSubject} (${safeChapter}).`
-        ),
-        sourceType: 'AI-Generated Practice',
-        difficulty: safeDifficulty,
-        durationMinutes: Math.max(8, sanitizedQuestions.length * 2),
-        questions: sanitizedQuestions,
-      };
+      const parsed = JSON.parse((interaction.output_text || '{}').trim());
+      return res.json({
+        mode: 'live_ai',
+        candidateName: typeof parsed.candidateName === 'string' ? parsed.candidateName : '',
+        occupation: String(parsed.occupation || 'General worker'),
+        category: parsed.category === 'technical' ? 'technical' : 'non_technical',
+        yearsExperience: Math.max(1, Math.min(50, Number(parsed.yearsExperience) || 1)),
+        language: safeLang,
+        skillsDetected: Array.isArray(parsed.skillsDetected) ? parsed.skillsDetected.slice(0, 8).map(String) : [],
+        simpleReply: String(parsed.simpleReply || 'Thank you! I understood your work.'),
+      });
+    } catch (err: any) {
+      console.error('AI voice-extract error:', err?.message || err);
+      const fallback = localVoiceExtract(transcript, safeLang);
+      return res.json({
+        ...fallback,
+        notice: 'Demonstration Mode: Live AI temporarily unavailable, so offline matching was used.',
+      });
+    }
+  });
 
-      res.json({ quiz, fallbackUsed: false });
-    } catch (error: any) {
-      console.error('AI Quiz generation error:', error);
-      const classified = classifyGeminiError(error);
+  // =========================================================
+  // AI Endpoint 2: Simple Occupation-Specific Follow-Up Questions
+  // =========================================================
+  app.post('/api/rpl/ai/followups', async (req, res) => {
+    const { occupation = 'Electrician', yearsExperience = 2, workSummary = '', language = 'en' } = req.body || {};
+    const safeLang: WorkerLanguage = language === 'te' || language === 'hi' ? language : 'en';
+    const std = await getStandardByOccupation(String(occupation)).catch(() => findStandardForOccupation(String(occupation)));
 
-      if (requireLiveAi) {
-        return res.status(classified.statusCode).json({
-          error: classified.message,
-          retryable: classified.retryable,
-          statusCode: classified.statusCode,
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        return res.json({
+          mode: 'demo_fallback',
+          questions: std.sampleQuestions[safeLang] || std.sampleQuestions.en,
         });
       }
 
-      const backupQuiz = buildBackupQuizPayload({
-        boardCode: safeBoard,
-        examName: safeExamName,
-        classLevel: safeClass,
-        streamName: safeStream,
-        subjectName: safeSubject,
-        chapterName: safeChapter,
-        difficulty: safeDifficulty,
-        questionCount: safeCount,
+      const ai = getGeminiClient();
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        store: false,
+        system_instruction: `Ask ONLY 3 very short, warm, easy-to-answer follow-up questions in ${languageName(safeLang)} for a ${occupation} with ${yearsExperience} years of experience. Use simple everyday words. Never mention NSQF, competencies, rubrics, or jargon. Ask only what is still missing based on what they already said.`,
+        input: `Worker has already shared: "${String(workSummary || 'Nothing yet').slice(0, 800)}". Give 3 short questions.`,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              questions: { type: 'array', items: { type: 'string' } },
+            },
+            required: ['questions'],
+          },
+        },
+        generation_config: { thinking_level: 'low' },
       });
 
-      res.json({
-        quiz: backupQuiz,
-        fallbackUsed: true,
-        aiStatusCode: classified.statusCode,
-        fallbackReason: classified.message,
-        retryable: classified.retryable,
+      const parsed = JSON.parse((interaction.output_text || '{}').trim());
+      if (Array.isArray(parsed.questions) && parsed.questions.length > 0) {
+        return res.json({
+          mode: 'live_ai',
+          questions: parsed.questions.slice(0, 3).map(String),
+        });
+      }
+      return res.json({ mode: 'demo_fallback', questions: std.sampleQuestions[safeLang] || std.sampleQuestions.en });
+    } catch (err: any) {
+      console.error('AI followups error:', err?.message || err);
+      return res.json({
+        mode: 'demo_fallback',
+        questions: std.sampleQuestions[safeLang] || std.sampleQuestions.en,
       });
     }
   });
 
   // =========================================================
-  // Public Content Routes (Boards, Syllabus, Quizzes, Papers, Resources, Platform Info)
+  // AI Endpoint 3: Multimodal Skill Analysis Engine
+  // (Supports text, voice transcript, Q&A, AND uploaded photos/PDFs)
   // =========================================================
-  app.get('/api/boards', async (_req, res) => {
-    try {
-      const meta = await listBoardsWithMeta();
-      res.json({
-        boards: EDUCATION_BOARDS,
-        dbMeta: meta,
-      });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message || 'Failed to load education boards' });
+  app.post('/api/rpl/ai/analyze', async (req, res) => {
+    const rate = checkAiRateLimit(req.ip || 'unknown');
+    if (!rate.allowed) {
+      return res.status(429).json({ error: `Please wait ${rate.retryAfterSec}s before running another analysis.` });
     }
-  });
 
-  app.get('/api/syllabus', async (req, res) => {
+    const { workerId, workerData } = req.body || {};
+    let worker: WorkerRecord | null = null;
+    if (workerId) {
+      worker = await getWorkerById(String(workerId)).catch(() => null);
+    }
+    if (!worker && workerData) {
+      worker = workerData as WorkerRecord;
+    }
+    if (!worker || !worker.occupation) {
+      return res.status(400).json({ error: 'Worker profile with occupation is required.' });
+    }
+
+    const safeLang: WorkerLanguage = worker.language === 'te' || worker.language === 'hi' ? worker.language : 'en';
+    const std = await getStandardByOccupation(worker.occupation).catch(() => findStandardForOccupation(worker.occupation));
+
     try {
-      const dbEntries = await listSyllabusEntries();
-      const boardNameMap: Record<string, string> = {
-        AP_BOARD: 'AP State Board',
-        CBSE: 'CBSE Board',
-        ICSE: 'ICSE Board',
-        ISC: 'ISC Board',
+      if (!process.env.GEMINI_API_KEY) {
+        const demoResult = runLocalDemoAnalysis(worker, std);
+        if (workerId) {
+          await saveWorkerRecord({
+            ...worker,
+            aiAnalysis: demoResult,
+            assessmentStatus:
+              ['approved', 'bridge_training', 'rejected', 'evidence_requested'].includes(worker.assessmentStatus)
+                ? worker.assessmentStatus
+                : 'ai_analyzed',
+          });
+        }
+        return res.json({ analysis: demoResult });
+      }
+
+      const ai = getGeminiClient();
+
+      const rubricDescription = std.units
+        .map(
+          (u) =>
+            `- ${u.code} (${u.category}, weight ${u.weight} pts): ${u.title} — ${u.description}. Bridge module if missing: ${u.bridgeModule}`
+        )
+        .join('\n');
+
+      const workerTextBlock = [
+        `Worker Name: ${worker.candidateName}`,
+        `Occupation: ${worker.occupation} (${worker.category})`,
+        `Years of Experience: ${worker.yearsExperience}`,
+        `Preferred Language: ${languageName(safeLang)}`,
+        `Work Description: ${worker.workSummary || 'Not provided'}`,
+        worker.voiceTranscript ? `Voice Transcript: ${worker.voiceTranscript}` : '',
+        (worker.qaResponses || []).length > 0
+          ? `Follow-up Answers:\n${worker.qaResponses.map((q) => `Q: ${q.question}\nA: ${q.answer}`).join('\n')}`
+          : '',
+        `Selected Tasks: ${(worker.selectedTasks || []).join(', ') || 'None selected'}`,
+        `Selected Tools: ${(worker.selectedTools || []).join(', ') || 'None selected'}`,
+        `Safety Practices Followed: ${(worker.safetyPractices || []).join(', ') || 'None selected'}`,
+        `Evidence Metadata: ${(worker.evidence || []).map((e) => `${e.type} - ${e.label} (${e.fileName}): ${e.note || ''}`).join('; ') || 'None uploaded'}`,
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const inputBlocks: Array<{ type: 'text'; text: string } | { type: 'image'; mime_type: string; data: string } | { type: 'document'; mime_type: string; data: string }> = [];
+
+      // Attach up to 3 uploaded photos/documents for real multimodal Gemini analysis
+      const attachable = (worker.evidence || [])
+        .filter((e) => typeof e.dataUrl === 'string' && e.dataUrl.startsWith('data:'))
+        .slice(0, 3);
+      for (const ev of attachable) {
+        const parsed = parseDataUrl(ev.dataUrl!);
+        if (!parsed) continue;
+        if (parsed.mimeType === 'application/pdf') {
+          inputBlocks.push({ type: 'document', mime_type: 'application/pdf', data: parsed.data });
+        } else {
+          inputBlocks.push({ type: 'image', mime_type: parsed.mimeType, data: parsed.data });
+        }
+      }
+
+      inputBlocks.push({
+        type: 'text',
+        text: `Analyse this worker's practical skills against the NSQF rubric below.\n\nQUALIFICATION PACK: ${std.title} (${std.qpCode || std.code}, ${std.nsqfLevel})\nRUBRIC UNITS (total 100 pts):\n${rubricDescription}\n\nWORKER SUBMISSION:\n${workerTextBlock}`,
+      });
+
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        store: false,
+        system_instruction: [
+          'You are SKILLPRO AI, an assistive Recognition of Prior Learning (RPL) skill analysis engine for the Ministry of Skill Development and Entrepreneurship (MSDE), India.',
+          'CRITICAL RULES:',
+          '1. NEVER auto-certify or claim the worker is officially certified. Final certification always belongs to an authorised human assessor.',
+          '2. Use SIMPLE, warm, dignified everyday words for simpleSummaryEn and simpleSummaryLocalized so workers with limited education immediately understand what they did well and what to show next.',
+          `3. Write simpleSummaryLocalized in natural, friendly ${languageName(safeLang)}.`,
+          '4. Ground EVERY score strictly in the provided weighted rubric units and explain the exact reason for each finding.',
+          '5. If no evidence or mention exists for safety practices, mark safety as "Needs Verification" — never assume unmentioned skills.',
+          '6. Describe what you honestly observe in any attached photo/document inside evidenceFindings.',
+        ].join('\n'),
+        input: inputBlocks,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              estimatedSkillLevel: {
+                type: 'string',
+                enum: [
+                  'Beginner (Level 1-2)',
+                  'Intermediate (Level 3)',
+                  'Skilled Practitioner (Level 4)',
+                  'Master Practitioner (Level 5)',
+                ],
+              },
+              overallRubricScore: { type: 'integer' },
+              rubricBreakdown: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    unitCode: { type: 'string' },
+                    unitTitle: { type: 'string' },
+                    category: { type: 'string' },
+                    weight: { type: 'integer' },
+                    score: { type: 'integer' },
+                    status: { type: 'string', enum: ['Demonstrated', 'Partial', 'Needs Verification'] },
+                    matchedSignals: { type: 'array', items: { type: 'string' } },
+                    reason: { type: 'string' },
+                    bridgeModule: { type: 'string' },
+                  },
+                  required: ['unitCode', 'unitTitle', 'weight', 'score', 'status', 'reason'],
+                },
+              },
+              identifiedSkills: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    skill: { type: 'string' },
+                    confidence: { type: 'string', enum: ['Strong', 'Moderate'] },
+                    evidenceSource: { type: 'string' },
+                    explanation: { type: 'string' },
+                  },
+                  required: ['skill', 'confidence', 'explanation'],
+                },
+              },
+              demonstratedCompetencies: { type: 'array', items: { type: 'string' } },
+              needsVerification: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    competency: { type: 'string' },
+                    reason: { type: 'string' },
+                    suggestedEvidence: { type: 'string' },
+                  },
+                  required: ['competency', 'reason', 'suggestedEvidence'],
+                },
+              },
+              recommendedTraining: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    module: { type: 'string' },
+                    duration: { type: 'string' },
+                    priority: { type: 'string', enum: ['High', 'Medium', 'Optional'] },
+                    reason: { type: 'string' },
+                  },
+                  required: ['module', 'duration', 'priority', 'reason'],
+                },
+              },
+              simpleSummaryEn: { type: 'string' },
+              simpleSummaryLocalized: { type: 'string' },
+              evidenceFindings: { type: 'array', items: { type: 'string' } },
+            },
+            required: [
+              'estimatedSkillLevel',
+              'overallRubricScore',
+              'rubricBreakdown',
+              'identifiedSkills',
+              'demonstratedCompetencies',
+              'needsVerification',
+              'recommendedTraining',
+              'simpleSummaryEn',
+              'simpleSummaryLocalized',
+              'evidenceFindings',
+            ],
+          },
+        },
+        generation_config: { thinking_level: 'low' },
+      });
+
+      const parsed = JSON.parse((interaction.output_text || '{}').trim());
+      const breakdownSum = Array.isArray(parsed.rubricBreakdown)
+        ? parsed.rubricBreakdown.reduce((acc: number, item: any) => acc + Math.max(0, Number(item.score) || 0), 0)
+        : Number(parsed.overallRubricScore) || 0;
+
+      const analysis: AiAnalysisResult = {
+        mode: 'live_ai',
+        modelUsed: 'gemini-helium',
+        occupationUnderstood: worker.occupation,
+        estimatedSkillLevel: parsed.estimatedSkillLevel || 'Intermediate (Level 3)',
+        nsqfLevelSuggested: std.nsqfLevel,
+        qualificationPackCode: std.qpCode || std.code,
+        overallRubricScore: Math.max(0, Math.min(100, Math.round(breakdownSum))),
+        rubricBreakdown: (parsed.rubricBreakdown || []).map((u: any) => ({
+          unitCode: String(u.unitCode || ''),
+          unitTitle: String(u.unitTitle || ''),
+          category: String(u.category || 'Core Skill'),
+          weight: Math.max(1, Number(u.weight) || 25),
+          score: Math.max(0, Number(u.score) || 0),
+          status: u.status === 'Demonstrated' || u.status === 'Partial' ? u.status : 'Needs Verification',
+          matchedSignals: Array.isArray(u.matchedSignals) ? u.matchedSignals.map(String) : [],
+          reason: String(u.reason || ''),
+          bridgeModule: String(u.bridgeModule || 'Short practical refresher'),
+        })),
+        identifiedSkills: (parsed.identifiedSkills || []).map((s: any) => ({
+          skill: String(s.skill || ''),
+          confidence: s.confidence === 'Strong' ? 'Strong' : 'Moderate',
+          evidenceSource: String(s.evidenceSource || 'Worker submission'),
+          explanation: String(s.explanation || ''),
+        })),
+        demonstratedCompetencies: Array.isArray(parsed.demonstratedCompetencies)
+          ? parsed.demonstratedCompetencies.map(String)
+          : [],
+        needsVerification: (parsed.needsVerification || []).map((n: any) => ({
+          competency: String(n.competency || ''),
+          reason: String(n.reason || ''),
+          suggestedEvidence: String(n.suggestedEvidence || 'Show during practical check.'),
+        })),
+        recommendedTraining: (parsed.recommendedTraining || []).map((t: any) => ({
+          module: String(t.module || ''),
+          duration: String(t.duration || '1–2 days'),
+          priority: t.priority === 'High' || t.priority === 'Optional' ? t.priority : 'Medium',
+          reason: String(t.reason || ''),
+        })),
+        simpleSummaryEn: String(parsed.simpleSummaryEn || ''),
+        simpleSummaryLocalized: String(parsed.simpleSummaryLocalized || parsed.simpleSummaryEn || ''),
+        language: safeLang,
+        evidenceFindings: Array.isArray(parsed.evidenceFindings) ? parsed.evidenceFindings.map(String) : [],
+        humanCertificationNote:
+          'This AI summary is only a helper. An authorised human assessor will review your work and make the final certification decision.',
+        analyzedAt: new Date().toISOString(),
       };
-      const mappedCustom = dbEntries.map((s) => {
-        let chapters: any[] = [];
-        try {
-          chapters = JSON.parse(s.chaptersJson || '[]');
-        } catch {
-          chapters = [];
-        }
-        return {
-          id: `custom-syl-${s.id}`,
-          dbId: s.id,
-          boardCode: s.boardCode,
-          boardName: boardNameMap[s.boardCode] || s.boardCode,
-          classLevel: s.classLevel,
-          streamName: s.streamName,
-          subjectCode: s.subjectCode,
-          subjectName: s.subjectName,
-          academicSession: s.academicSession,
-          revisionYear: s.revisionYear,
-          chapters,
-          practicalSyllabus: s.practicalSyllabus,
-          curriculumPdfUrl: s.curriculumPdfUrl || undefined,
-          curriculumPdfSource: 'Admin Published Syllabus',
-          officialWebsite: s.officialWebsite || 'https://cbseacademic.nic.in/',
-          isCustomUploaded: true,
-        };
-      });
 
-      const boardFilter = typeof req.query.board === 'string' ? req.query.board : '';
-      const classFilter = typeof req.query.classLevel === 'string' ? req.query.classLevel : '';
+      if (workerId) {
+        await saveWorkerRecord({
+          ...worker,
+          aiAnalysis: analysis,
+          assessmentStatus:
+            ['approved', 'bridge_training', 'rejected', 'evidence_requested'].includes(worker.assessmentStatus)
+              ? worker.assessmentStatus
+              : 'ai_analyzed',
+        });
+      }
 
-      const combined = [...mappedCustom, ...BOARD_SYLLABUS_CATALOG].filter((item) => {
-        if (boardFilter && boardFilter !== 'ALL' && item.boardCode !== boardFilter) return false;
-        if (classFilter && classFilter !== 'ALL' && item.classLevel !== classFilter) return false;
-        return true;
-      });
-
-      res.json({ syllabi: combined, customCount: mappedCustom.length });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message || 'Failed to load syllabi' });
+      return res.json({ analysis });
+    } catch (err: any) {
+      console.error('AI analyze error:', err?.message || err);
+      const demoResult = runLocalDemoAnalysis(
+        worker,
+        std,
+        'Demonstration Mode: Live AI analysis could not be reached right now, so a transparent NSQF rubric check was shown instead.'
+      );
+      if (workerId) {
+        await saveWorkerRecord({
+          ...worker,
+          aiAnalysis: demoResult,
+          assessmentStatus:
+            ['approved', 'bridge_training', 'rejected', 'evidence_requested'].includes(worker.assessmentStatus)
+              ? worker.assessmentStatus
+              : 'ai_analyzed',
+        }).catch(() => {});
+      }
+      return res.json({ analysis: demoResult });
     }
   });
 
-  app.get('/api/quizzes', async (req, res) => {
-    try {
-      const dbQuizzes = await listCustomQuizzes();
-      const boardNameMap: Record<string, string> = {
-        AP_BOARD: 'AP State Board',
-        CBSE: 'CBSE Board',
-        ICSE: 'ICSE Board',
-        ISC: 'ISC Board',
-        EAPCET: 'AP & TG EAPCET',
+  // =========================================================
+  // AI Endpoint 4: SkillPro Assistant (Simple Step-by-Step Guide)
+  // =========================================================
+  app.post('/api/rpl/ai/assistant', async (req, res) => {
+    const rate = checkAiRateLimit(req.ip || 'unknown');
+    if (!rate.allowed) {
+      return res.status(429).json({ error: `Please wait ${rate.retryAfterSec}s before sending another message.` });
+    }
+
+    const { messages = [], language = 'en', workerOccupation = '' } = req.body || {};
+    const safeLang: WorkerLanguage = language === 'te' || language === 'hi' ? language : 'en';
+    const cleanMessages = Array.isArray(messages)
+      ? messages
+          .slice(-10)
+          .filter((m: any) => m && typeof m.text === 'string' && m.text.trim())
+          .map((m: any) => `${m.role === 'user' ? 'Worker' : 'SkillPro Assistant'}: ${m.text.trim().slice(0, 600)}`)
+      : [];
+
+    const lastUserText =
+      [...messages].reverse().find((m: any) => m?.role === 'user')?.text?.toString() || '';
+
+    const demoFallbackReply = () => {
+      const lower = lastUserText.toLowerCase();
+      if (!workerOccupation && /tailor|electric|plumb|cook|farm|driv|carpenter|mechanic|weld|clean|beauty|sales|care|office|టైలర్|రైతు|दर्जी|किसान|बिजली/.test(lower)) {
+        const extracted = localVoiceExtract(lastUserText, safeLang);
+        return {
+          mode: 'demo_fallback' as const,
+          reply:
+            safeLang === 'te'
+              ? `చాలా బాగుంది! మీరు ${extracted.occupation} పని చేస్తారని అర్థమైంది. ఈ పనిని మీరు ఎన్ని సంవత్సరాలుగా చేస్తున్నారు?`
+              : safeLang === 'hi'
+                ? `बहुत बढ़िया! मैंने समझा कि आप ${extracted.occupation} का काम करते हैं। आप यह काम कितने सालों से कर रहे हैं?`
+                : `Great! I understand you work as a ${extracted.occupation}. How many years have you been doing this work?`,
+          quickReplies:
+            safeLang === 'te'
+              ? ['2 సంవత్సరాలు', '5 సంవత్సరాలు', '8+ సంవత్సరాలు']
+              : safeLang === 'hi'
+                ? ['2 साल', '5 साल', '8+ साल']
+                : ['2 years', '5 years', '8+ years'],
+        };
+      }
+      if (/year|yr|saal|సంవత్సర|साल|\d/.test(lower)) {
+        return {
+          mode: 'demo_fallback' as const,
+          reply:
+            safeLang === 'te'
+              ? 'ధన్యవాదాలు! మీరు రోజూ చేయగల ముఖ్యమైన పనులు 2 లేదా 3 చెప్పండి. పూర్తయ్యాక నేను మీ నైపుణ్యాలను సులభంగా జాబితా చేస్తాను.'
+              : safeLang === 'hi'
+                ? 'धन्यवाद! आप रोज़ कौन से 2 या 3 मुख्य काम करते हैं? बताइए, फिर मैं आपकी आसान कौशल सूची बना दूँगा।'
+                : 'Thank you! Tell me 2 or 3 things you can do well in your work. Then I can prepare your simple skill summary for an assessor to review.',
+          quickReplies:
+            safeLang === 'te'
+              ? ['ఇప్పుడు విశ్లేషణ చూడు', 'ఫోటో జతచేయి']
+              : safeLang === 'hi'
+                ? ['मेरा विश्लेषण देखें', 'फोटो जोड़ें']
+                : ['See my skill summary', 'Add a work photo'],
+        };
+      }
+      return {
+        mode: 'demo_fallback' as const,
+        reply:
+          safeLang === 'te'
+            ? 'నేను మీ SkillPro అసిస్టెంట్. మీరు ఏ పని చేస్తారో చెప్పండి (ఉదా: ఎలక్ట్రీషియన్, టైలర్, రైతు, వంట).'
+            : safeLang === 'hi'
+              ? 'मैं आपका SkillPro असिस्टेंट हूँ। आप कौन सा काम करते हैं? (जैसे: इलेक्ट्रिशियन, दर्जी, किसान, रसोइया)'
+              : 'I am SkillPro Assistant! Tell me what work you do (for example: Electrician, Tailor, Farmer, Cook, or Driver) and I will guide you one easy question at a time.',
+        quickReplies:
+          safeLang === 'te'
+            ? ['నేను టైలర్‌ను', 'నేను ఎలక్ట్రీషియన్‌ను', 'నేను రైతును']
+            : safeLang === 'hi'
+              ? ['मैं दर्जी हूँ', 'मैं इलेक्ट्रिशियन हूँ', 'मैं किसान हूँ']
+              : ['I am a tailor', 'I am an electrician', 'I am a farmer'],
       };
+    };
 
-      const mappedCustom = dbQuizzes.map((q) => {
-        let questions: any[] = [];
-        try {
-          questions = JSON.parse(q.questionsJson || '[]');
-        } catch {
-          questions = [];
-        }
-        return {
-          id: `custom-quiz-${q.id}`,
-          dbId: q.id,
-          boardCode: q.boardCode,
-          boardName: boardNameMap[q.boardCode] || q.boardCode,
-          classLevel: q.classLevel,
-          streamName: q.streamName,
-          subjectName: q.subjectName,
-          chapterName: q.chapterName,
-          title: q.title,
-          description: q.description,
-          sourceType: q.sourceType || 'Admin Curated',
-          difficulty: q.difficulty || 'Standard',
-          durationMinutes: q.durationMinutes || 15,
-          questions,
-          isCustomUploaded: true,
-        };
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        return res.json(demoFallbackReply());
+      }
+
+      const ai = getGeminiClient();
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        store: false,
+        system_instruction: [
+          'You are "SkillPro Assistant", a very friendly, warm, patient helper guiding Indian informal-sector workers (electricians, farmers, tailors, cooks, drivers, plumbers, etc.) step by step.',
+          `Always reply in simple, everyday ${languageName(safeLang)}.`,
+          'Rules:',
+          '- Use 1–3 short sentences only.',
+          '- Ask ONLY ONE easy question at a time (1. What work? 2. How many years? 3. What specific tasks? 4. Mention photo & human assessor review).',
+          '- NEVER use technical words like NSQF, rubric, QP, NOS, score, algorithm, or competency matrix.',
+          '- Remind workers kindly that a real human assessor checks their work for final approval.',
+          'Also provide 2 or 3 super-short tap-to-answer quickReplies in the same language.',
+        ].join('\n'),
+        input: `${workerOccupation ? `Worker Occupation: ${workerOccupation}\n\n` : ''}Conversation so far:\n${cleanMessages.join('\n')}\n\nSkillPro Assistant:`,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              reply: { type: 'string' },
+              quickReplies: { type: 'array', items: { type: 'string' } },
+            },
+            required: ['reply', 'quickReplies'],
+          },
+        },
+        generation_config: { thinking_level: 'low' },
       });
 
-      const boardFilter = typeof req.query.board === 'string' ? req.query.board : '';
-      const classFilter = typeof req.query.classLevel === 'string' ? req.query.classLevel : '';
-
-      const combined = [...mappedCustom, ...MULTI_BOARD_QUIZZES].filter((item) => {
-        if (boardFilter && boardFilter !== 'ALL' && item.boardCode !== boardFilter) return false;
-        if (classFilter && classFilter !== 'ALL' && item.classLevel !== classFilter) return false;
-        return true;
+      const parsed = JSON.parse((interaction.output_text || '{}').trim());
+      return res.json({
+        mode: 'live_ai',
+        reply: String(parsed.reply || 'Tell me what work you do and I will help you!'),
+        quickReplies: Array.isArray(parsed.quickReplies) ? parsed.quickReplies.slice(0, 3).map(String) : [],
       });
-
-      res.json({ quizzes: combined, customCount: mappedCustom.length });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message || 'Failed to load quizzes' });
+    } catch (err: any) {
+      console.error('AI assistant error:', err?.message || err);
+      return res.json(demoFallbackReply());
     }
   });
 
-  app.get('/api/papers/uploaded', async (_req, res) => {
-    try {
-      const papers = await listUploadedPapersMetadata();
-      res.json({ papers });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message || 'Failed to load uploaded papers' });
-    }
-  });
-
-  app.get('/api/papers/uploaded/:id/pdf', async (req, res) => {
-    try {
-      const id = Number(req.params.id);
-      if (!Number.isInteger(id) || id <= 0) {
-        return res.status(400).json({ error: 'Invalid paper ID' });
-      }
-      const doc = await getUploadedPaperPdf(id);
-      if (!doc) {
-        return res.status(404).json({ error: 'Question paper PDF not found' });
-      }
-      if (!doc.pdfContent && doc.externalPdfUrl) {
-        const cleanRedirect = sanitizeHttpUrl(doc.externalPdfUrl);
-        if (cleanRedirect) {
-          return res.redirect(302, cleanRedirect);
-        }
-      }
-      if (!doc.pdfContent) {
-        return res.status(404).json({ error: 'Question paper PDF not found' });
-      }
-      const pdfBuffer = Buffer.from(doc.pdfContent, 'base64');
-      const safeName = sanitizeFileName(doc.fileName, `paper-${id}.pdf`);
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
-      res.setHeader('Content-Length', String(pdfBuffer.length));
-      res.send(pdfBuffer);
-    } catch (error: any) {
-      res.status(500).json({ error: error.message || 'Failed to stream paper PDF' });
-    }
-  });
-
-  app.get('/api/resources', async (_req, res) => {
-    try {
-      const resources = await listStudyResourcesMetadata();
-      res.json({ resources });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message || 'Failed to load study resources' });
-    }
-  });
-
-  app.get('/api/resources/:id/pdf', async (req, res) => {
-    try {
-      const id = Number(req.params.id);
-      if (!Number.isInteger(id) || id <= 0) {
-        return res.status(400).json({ error: 'Invalid resource ID' });
-      }
-      const doc = await getStudyResourcePdf(id);
-      if (!doc || !doc.pdfContent) {
-        return res.status(404).json({ error: 'Study resource PDF not found' });
-      }
-      const pdfBuffer = Buffer.from(doc.pdfContent, 'base64');
-      const safeName = sanitizeFileName(doc.fileName, `resource-${id}.pdf`);
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
-      res.setHeader('Content-Length', String(pdfBuffer.length));
-      res.send(pdfBuffer);
-    } catch (error: any) {
-      res.status(500).json({ error: error.message || 'Failed to stream resource PDF' });
-    }
-  });
-
-  app.get('/api/platform-info', async (req, res) => {
-    try {
-      const typeParam = typeof req.query.type === 'string' ? req.query.type : undefined;
-      const items = await listPlatformItems(typeParam);
-      res.json({ items });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message || 'Failed to load platform items' });
-    }
-  });
-
-  // =========================================================
-  // Student Account & Dashboard Routes
-  // =========================================================
-  app.get('/api/student/dashboard', requireAuth, async (req: AuthRequest, res) => {
-    try {
-      const uid = req.user?.uid;
-      if (!uid) {
-        return res.status(401).json({ error: 'Unauthorized' });
-      }
-      const email = req.user?.email || '';
-      const displayName = typeof req.user?.name === 'string' ? req.user.name : '';
-      const data = await getUserDashboardData(uid, email, displayName);
-      res.json(data);
-    } catch (error: any) {
-      res.status(500).json({ error: error.message || 'Failed to load dashboard' });
-    }
-  });
-
-  app.put('/api/student/profile', requireAuth, async (req: AuthRequest, res) => {
-    try {
-      const uid = req.user?.uid;
-      if (!uid) {
-        return res.status(401).json({ error: 'Unauthorized' });
-      }
-      const email = req.user?.email || '';
-      const { fullName, educationStage, preferredStream, targetExam, stateName } = req.body || {};
-
-      if (typeof fullName !== 'string' || fullName.trim().length < 2) {
-        return res.status(400).json({ error: 'Please enter your full name (at least 2 characters).' });
-      }
-      if (typeof educationStage !== 'string' || !educationStage.trim()) {
-        return res.status(400).json({ error: 'Education stage is required.' });
-      }
-
-      const updated = await updateUserProfile(uid, email, {
-        fullName: fullName.slice(0, 120),
-        educationStage: educationStage.slice(0, 60),
-        preferredStream: typeof preferredStream === 'string' ? preferredStream.slice(0, 80) : 'MPC',
-        targetExam: typeof targetExam === 'string' ? targetExam.slice(0, 80) : 'JEE Main',
-        stateName: typeof stateName === 'string' ? stateName.slice(0, 60) : 'Andhra Pradesh',
-      });
-
-      res.json({ user: updated });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message || 'Failed to update profile' });
-    }
-  });
-
-  app.post('/api/student/bookmarks/toggle', requireAuth, async (req: AuthRequest, res) => {
-    try {
-      const uid = req.user?.uid;
-      if (!uid) {
-        return res.status(401).json({ error: 'Unauthorized' });
-      }
-      const email = req.user?.email || '';
-      const { itemType, itemId, title, subtitle } = req.body || {};
-
-      const allowedTypes = new Set([
-        'course',
-        'scholarship',
-        'exam',
-        'college',
-        'paper',
-        'resource',
-        'syllabus',
-        'quiz',
-      ]);
-      if (!allowedTypes.has(itemType) || typeof itemId !== 'string' || typeof title !== 'string') {
-        return res.status(400).json({ error: 'Invalid bookmark payload.' });
-      }
-
-      const result = await toggleBookmark(uid, email, {
-        itemType,
-        itemId: itemId.slice(0, 100),
-        title: title.slice(0, 160),
-        subtitle: typeof subtitle === 'string' ? subtitle.slice(0, 200) : '',
-      });
-      res.json(result);
-    } catch (error: any) {
-      res.status(500).json({ error: error.message || 'Failed to toggle bookmark' });
-    }
-  });
-
-  app.delete('/api/student/bookmarks/:id', requireAuth, async (req: AuthRequest, res) => {
-    try {
-      const uid = req.user?.uid;
-      if (!uid) {
-        return res.status(401).json({ error: 'Unauthorized' });
-      }
-      const bookmarkId = Number(req.params.id);
-      if (!Number.isInteger(bookmarkId) || bookmarkId <= 0) {
-        return res.status(400).json({ error: 'Invalid bookmark ID.' });
-      }
-      await deleteBookmarkById(uid, req.user?.email || '', bookmarkId);
-      res.json({ ok: true });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message || 'Failed to delete bookmark' });
-    }
-  });
-
-  app.post('/api/student/goals', requireAuth, async (req: AuthRequest, res) => {
-    try {
-      const uid = req.user?.uid;
-      if (!uid) {
-        return res.status(401).json({ error: 'Unauthorized' });
-      }
-      const { title, examTag, dueDate } = req.body || {};
-      if (typeof title !== 'string' || title.trim().length < 2) {
-        return res.status(400).json({ error: 'Study task title must be at least 2 characters.' });
-      }
-      const goal = await createStudyGoal(uid, req.user?.email || '', {
-        title: title.slice(0, 200),
-        examTag: typeof examTag === 'string' ? examTag.slice(0, 60) : 'General',
-        dueDate: typeof dueDate === 'string' ? dueDate.slice(0, 40) : '',
-      });
-      res.status(201).json({ goal });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message || 'Failed to add study goal' });
-    }
-  });
-
-  app.patch('/api/student/goals/:id', requireAuth, async (req: AuthRequest, res) => {
-    try {
-      const uid = req.user?.uid;
-      if (!uid) {
-        return res.status(401).json({ error: 'Unauthorized' });
-      }
-      const goalId = Number(req.params.id);
-      const { completed } = req.body || {};
-      if (!Number.isInteger(goalId) || goalId <= 0 || typeof completed !== 'boolean') {
-        return res.status(400).json({ error: 'Invalid goal update payload.' });
-      }
-      const goal = await updateStudyGoalStatus(uid, req.user?.email || '', goalId, completed);
-      res.json({ goal });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message || 'Failed to update study goal' });
-    }
-  });
-
-  app.delete('/api/student/goals/:id', requireAuth, async (req: AuthRequest, res) => {
-    try {
-      const uid = req.user?.uid;
-      if (!uid) {
-        return res.status(401).json({ error: 'Unauthorized' });
-      }
-      const goalId = Number(req.params.id);
-      if (!Number.isInteger(goalId) || goalId <= 0) {
-        return res.status(400).json({ error: 'Invalid goal ID.' });
-      }
-      await deleteStudyGoalById(uid, req.user?.email || '', goalId);
-      res.json({ ok: true });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message || 'Failed to delete study goal' });
-    }
-  });
-
-  app.post('/api/student/downloads', requireAuth, async (req: AuthRequest, res) => {
-    try {
-      const uid = req.user?.uid;
-      if (!uid) {
-        return res.status(401).json({ error: 'Unauthorized' });
-      }
-      const { paperId, paperTitle, examName } = req.body || {};
-      if (typeof paperId !== 'string' || typeof paperTitle !== 'string' || typeof examName !== 'string') {
-        return res.status(400).json({ error: 'Invalid paper download payload.' });
-      }
-      const download = await recordPaperDownload(uid, req.user?.email || '', {
-        paperId: paperId.slice(0, 100),
-        paperTitle: paperTitle.slice(0, 180),
-        examName: examName.slice(0, 80),
-      });
-      res.status(201).json({ download });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message || 'Failed to record paper download' });
-    }
-  });
-
-  app.post('/api/student/quiz-attempts', requireAuth, async (req: AuthRequest, res) => {
-    try {
-      const uid = req.user?.uid;
-      if (!uid) {
-        return res.status(401).json({ error: 'Unauthorized' });
-      }
-      const {
-        quizId,
-        quizTitle,
-        boardCode,
-        classLevel,
-        subjectName,
-        score,
-        totalQuestions,
-        accuracyPercent,
-        sourceType,
-      } = req.body || {};
-
-      if (
-        typeof quizId !== 'string' ||
-        typeof quizTitle !== 'string' ||
-        !Number.isInteger(Number(score)) ||
-        !Number.isInteger(Number(totalQuestions)) ||
-        Number(totalQuestions) <= 0
-      ) {
-        return res.status(400).json({ error: 'Invalid quiz attempt payload.' });
-      }
-
-      const attempt = await recordQuizAttempt(uid, req.user?.email || '', {
-        quizId: quizId.slice(0, 100),
-        quizTitle: quizTitle.slice(0, 180),
-        boardCode: typeof boardCode === 'string' ? boardCode.slice(0, 30) : 'CBSE',
-        classLevel: typeof classLevel === 'string' ? classLevel.slice(0, 30) : '10th',
-        subjectName: typeof subjectName === 'string' ? subjectName.slice(0, 80) : 'General',
-        score: Number(score),
-        totalQuestions: Number(totalQuestions),
-        accuracyPercent: Number.isFinite(Number(accuracyPercent))
-          ? Math.min(100, Math.max(0, Math.round(Number(accuracyPercent))))
-          : Math.round((Number(score) / Number(totalQuestions)) * 100),
-        sourceType: typeof sourceType === 'string' ? sourceType.slice(0, 60) : 'Board-Pattern Practice',
-      });
-
-      res.status(201).json({ attempt });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message || 'Failed to record quiz attempt' });
-    }
-  });
-
-  // =========================================================
-  // Admin Dashboard Routes (Verified Admin Role Required)
-  // =========================================================
-  app.get('/api/admin/overview', requireAdmin, async (_req: AuthRequest, res) => {
-    try {
-      const overview = await getAdminOverviewStats();
-      res.json(overview);
-    } catch (error: any) {
-      res.status(500).json({ error: error.message || 'Failed to load admin overview' });
-    }
-  });
-
-  app.post('/api/admin/papers', requireAdmin, async (req: AuthRequest, res) => {
-    try {
-      const {
-        title,
-        boardCode,
-        stateName,
-        folderGroup,
-        examName,
-        classLevel,
-        streamOrBranch,
-        year,
-        academicSession,
-        paperType,
-        paperCode,
-        shiftOrSet,
-        examDate,
-        subjectFocus,
-        medium,
-        examType,
-        totalQuestions,
-        duration,
-        fileName,
-        pdfBase64,
-        externalPdfUrl,
-        answerKeyUrl,
-        solutionsPdfUrl,
-        sourceWebsite,
-        sourceType,
-      } = req.body || {};
-
-      if (typeof title !== 'string' || title.trim().length < 3) {
-        return res.status(400).json({ error: 'Paper title must be at least 3 characters.' });
-      }
-      if (typeof examName !== 'string' || !examName.trim()) {
-        return res.status(400).json({ error: 'Exam or Board name is required.' });
-      }
-      const allowedLevels = new Set(['10th', '11th', '12th', 'Diploma', 'Entrance']);
-      if (typeof classLevel !== 'string' || !allowedLevels.has(classLevel)) {
-        return res
-          .status(400)
-          .json({ error: 'Class level must be 10th, 11th, 12th, Diploma, or Entrance.' });
-      }
-      const allowedFolders = new Set([
-        '10th SSC',
-        'Intermediate',
-        'Polytechnic',
-        'CBSE',
-        'ICSE',
-        'ISC',
-        'Entrance Exams',
-      ]);
-      const cleanFolderGroup =
-        typeof folderGroup === 'string' && allowedFolders.has(folderGroup)
-          ? folderGroup
-          : classLevel === '10th'
-            ? '10th SSC'
-            : classLevel === '11th' || classLevel === '12th'
-              ? 'Intermediate'
-              : classLevel === 'Diploma'
-                ? 'Polytechnic'
-                : 'Entrance Exams';
-
-      const cleanBoardCode = inferBoardCode(boardCode, cleanFolderGroup, examName);
-
-      const parsedYear = Number(year);
-      if (!Number.isInteger(parsedYear) || parsedYear < 2000 || parsedYear > 2030) {
-        return res.status(400).json({ error: 'Year must be between 2000 and 2030.' });
-      }
-
-      const cleanExternalPdfUrl = sanitizeHttpUrl(externalPdfUrl);
-      if (typeof externalPdfUrl === 'string' && externalPdfUrl.trim() && !cleanExternalPdfUrl) {
-        return res.status(400).json({ error: 'Direct PDF URL must begin with https:// or http://' });
-      }
-      const cleanAnswerKeyUrl = sanitizeHttpUrl(answerKeyUrl);
-      if (typeof answerKeyUrl === 'string' && answerKeyUrl.trim() && !cleanAnswerKeyUrl) {
-        return res.status(400).json({ error: 'Answer Key URL must begin with https:// or http://' });
-      }
-      const cleanSolutionsPdfUrl = sanitizeHttpUrl(solutionsPdfUrl);
-      if (typeof solutionsPdfUrl === 'string' && solutionsPdfUrl.trim() && !cleanSolutionsPdfUrl) {
-        return res.status(400).json({ error: 'Solutions PDF URL must begin with https:// or http://' });
-      }
-
-      let pdfContent = '';
-      let safeFileName = '';
-      let fileSize = 'Verified External PDF';
-
-      if (typeof pdfBase64 === 'string' && pdfBase64.trim()) {
-        const validatedPdf = validateBase64Pdf(pdfBase64);
-        pdfContent = validatedPdf.base64;
-        safeFileName = sanitizeFileName(fileName, 'question-paper.pdf');
-        fileSize = `${formatFileSize(validatedPdf.bytes)} PDF`;
-      } else if (!cleanExternalPdfUrl) {
-        return res
-          .status(400)
-          .json({ error: 'Provide either an uploaded PDF file or a verified direct PDF URL.' });
-      }
-
-      const allowedSourceTypes = new Set(['Official', 'Third-Party Archive', 'Admin Uploaded']);
-      const cleanSourceType =
-        typeof sourceType === 'string' && allowedSourceTypes.has(sourceType)
-          ? sourceType
-          : pdfContent
-            ? 'Admin Uploaded'
-            : 'Third-Party Archive';
-
-      const paper = await createUploadedPaper({
-        title: title.trim().slice(0, 180),
-        boardCode: cleanBoardCode,
-        stateName:
-          typeof stateName === 'string' && stateName.trim()
-            ? stateName.trim().slice(0, 60)
-            : cleanBoardCode === 'AP_BOARD'
-              ? 'Andhra Pradesh'
-              : 'All India',
-        folderGroup: cleanFolderGroup,
-        examName: examName.trim().slice(0, 80),
-        classLevel,
-        streamOrBranch:
-          typeof streamOrBranch === 'string' && streamOrBranch.trim()
-            ? streamOrBranch.trim().slice(0, 60)
-            : 'General',
-        year: parsedYear,
-        academicSession:
-          typeof academicSession === 'string' && academicSession.trim()
-            ? academicSession.trim().slice(0, 20)
-            : `${parsedYear - 1}-${String(parsedYear).slice(-2)}`,
-        paperType:
-          typeof paperType === 'string' && paperType.trim()
-            ? paperType.trim().slice(0, 40)
-            : 'Previous Year Paper',
-        paperCode: typeof paperCode === 'string' ? paperCode.trim().slice(0, 50) : '',
-        shiftOrSet: typeof shiftOrSet === 'string' ? shiftOrSet.trim().slice(0, 80) : 'Official Set',
-        examDate: typeof examDate === 'string' ? examDate.trim().slice(0, 60) : '',
-        subjectFocus:
-          typeof subjectFocus === 'string' && subjectFocus.trim()
-            ? subjectFocus.trim().slice(0, 140)
-            : 'All Subjects',
-        medium:
-          typeof medium === 'string' && medium.trim() ? medium.trim().slice(0, 50) : 'English',
-        examType:
-          typeof examType === 'string' && examType.trim()
-            ? examType.trim().slice(0, 60)
-            : 'Board Examination',
-        totalQuestions: Number.isInteger(Number(totalQuestions)) ? Number(totalQuestions) : 75,
-        duration: typeof duration === 'string' && duration.trim() ? duration.trim().slice(0, 40) : '3 Hours',
-        fileName: safeFileName,
-        fileSize,
-        pdfContent,
-        externalPdfUrl: cleanExternalPdfUrl,
-        answerKeyUrl: cleanAnswerKeyUrl,
-        solutionsPdfUrl: cleanSolutionsPdfUrl,
-        sourceWebsite:
-          typeof sourceWebsite === 'string' && sourceWebsite.trim()
-            ? sourceWebsite.trim().slice(0, 140)
-            : pdfContent
-              ? 'StudentPath Cloud SQL'
-              : 'External Archive',
-        sourceType: cleanSourceType,
-        uploadedByEmail: req.user?.email || 'admin',
-      });
-
-      res.status(201).json({ paper });
-    } catch (error: any) {
-      res.status(400).json({ error: error.message || 'Failed to upload question paper' });
-    }
-  });
-
-  app.put('/api/admin/papers/:id', requireAdmin, async (req: AuthRequest, res) => {
-    try {
-      const id = Number(req.params.id);
-      if (!Number.isInteger(id) || id <= 0) {
-        return res.status(400).json({ error: 'Invalid paper ID.' });
-      }
-      const {
-        title,
-        boardCode,
-        stateName,
-        folderGroup,
-        examName,
-        classLevel,
-        streamOrBranch,
-        year,
-        academicSession,
-        paperType,
-        paperCode,
-        shiftOrSet,
-        examDate,
-        subjectFocus,
-        medium,
-        examType,
-        totalQuestions,
-        duration,
-        externalPdfUrl,
-        answerKeyUrl,
-        solutionsPdfUrl,
-        sourceWebsite,
-        sourceType,
-      } = req.body || {};
-
-      if (typeof title !== 'string' || title.trim().length < 3) {
-        return res.status(400).json({ error: 'Paper title must be at least 3 characters.' });
-      }
-
-      const cleanExternal = sanitizeHttpUrl(externalPdfUrl);
-      if (typeof externalPdfUrl === 'string' && externalPdfUrl.trim() && !cleanExternal) {
-        return res.status(400).json({ error: 'Direct PDF URL must begin with https:// or http://' });
-      }
-      const cleanAnswerKey = sanitizeHttpUrl(answerKeyUrl);
-      if (typeof answerKeyUrl === 'string' && answerKeyUrl.trim() && !cleanAnswerKey) {
-        return res.status(400).json({ error: 'Answer Key URL must begin with https:// or http://' });
-      }
-      const cleanSolutions = sanitizeHttpUrl(solutionsPdfUrl);
-      if (typeof solutionsPdfUrl === 'string' && solutionsPdfUrl.trim() && !cleanSolutions) {
-        return res.status(400).json({ error: 'Solutions PDF URL must begin with https:// or http://' });
-      }
-
-      const parsedYear = Number(year);
-      const updated = await updateUploadedPaper(id, {
-        title: title.trim().slice(0, 180),
-        ...(typeof boardCode === 'string' && boardCode ? { boardCode: boardCode.slice(0, 30) } : {}),
-        ...(typeof stateName === 'string' && stateName ? { stateName: stateName.slice(0, 60) } : {}),
-        ...(typeof folderGroup === 'string' && folderGroup ? { folderGroup: folderGroup.slice(0, 40) } : {}),
-        ...(typeof examName === 'string' && examName ? { examName: examName.slice(0, 80) } : {}),
-        ...(typeof classLevel === 'string' && classLevel ? { classLevel: classLevel.slice(0, 30) } : {}),
-        ...(typeof streamOrBranch === 'string' ? { streamOrBranch: streamOrBranch.slice(0, 60) } : {}),
-        ...(Number.isInteger(parsedYear) && parsedYear >= 2000 && parsedYear <= 2030 ? { year: parsedYear } : {}),
-        ...(typeof academicSession === 'string' ? { academicSession: academicSession.slice(0, 20) } : {}),
-        ...(typeof paperType === 'string' ? { paperType: paperType.slice(0, 40) } : {}),
-        ...(typeof paperCode === 'string' ? { paperCode: paperCode.slice(0, 50) } : {}),
-        ...(typeof shiftOrSet === 'string' ? { shiftOrSet: shiftOrSet.slice(0, 80) } : {}),
-        ...(typeof examDate === 'string' ? { examDate: examDate.trim().slice(0, 60) } : {}),
-        ...(typeof subjectFocus === 'string' ? { subjectFocus: subjectFocus.slice(0, 140) } : {}),
-        ...(typeof medium === 'string' ? { medium: medium.slice(0, 50) } : {}),
-        ...(typeof examType === 'string' ? { examType: examType.slice(0, 60) } : {}),
-        ...(Number.isInteger(Number(totalQuestions)) ? { totalQuestions: Number(totalQuestions) } : {}),
-        ...(typeof duration === 'string' ? { duration: duration.slice(0, 40) } : {}),
-        ...(typeof externalPdfUrl === 'string' ? { externalPdfUrl: cleanExternal } : {}),
-        ...(typeof answerKeyUrl === 'string' ? { answerKeyUrl: cleanAnswerKey } : {}),
-        ...(typeof solutionsPdfUrl === 'string' ? { solutionsPdfUrl: cleanSolutions } : {}),
-        ...(typeof sourceWebsite === 'string' ? { sourceWebsite: sourceWebsite.slice(0, 140) } : {}),
-        ...(typeof sourceType === 'string' ? { sourceType: sourceType.slice(0, 40) } : {}),
-      });
-
-      if (!updated) return res.status(404).json({ error: 'Paper not found.' });
-      res.json({ paper: updated });
-    } catch (error: any) {
-      res.status(400).json({ error: error.message || 'Failed to update paper' });
-    }
-  });
-
-  app.delete('/api/admin/papers/:id', requireAdmin, async (req: AuthRequest, res) => {
-    try {
-      const id = Number(req.params.id);
-      if (!Number.isInteger(id) || id <= 0) {
-        return res.status(400).json({ error: 'Invalid paper ID.' });
-      }
-      const ok = await deleteUploadedPaper(id);
-      if (!ok) return res.status(404).json({ error: 'Paper not found.' });
-      res.json({ ok: true });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message || 'Failed to delete paper' });
-    }
-  });
-
-  app.post('/api/admin/resources', requireAdmin, async (req: AuthRequest, res) => {
-    try {
-      const {
-        title,
-        boardCode,
-        category,
-        classLevel,
-        streamName,
-        subject,
-        language,
-        academicSession,
-        description,
-        externalUrl,
-        fileName,
-        pdfBase64,
-      } = req.body || {};
-
-      if (typeof title !== 'string' || title.trim().length < 3) {
-        return res.status(400).json({ error: 'Resource title must be at least 3 characters.' });
-      }
-      if (typeof description !== 'string' || description.trim().length < 5) {
-        return res.status(400).json({ error: 'Please include a short description for students.' });
-      }
-
-      const cleanUrl = sanitizeHttpUrl(externalUrl);
-      if (typeof externalUrl === 'string' && externalUrl.trim() && !cleanUrl) {
-        return res.status(400).json({ error: 'External URL must begin with https:// or http://' });
-      }
-
-      let finalPdfBase64 = '';
-      let finalFileName = '';
-      let finalFileSize = '';
-      if (typeof pdfBase64 === 'string' && pdfBase64.trim()) {
-        const validatedPdf = validateBase64Pdf(pdfBase64);
-        finalPdfBase64 = validatedPdf.base64;
-        finalFileName = sanitizeFileName(fileName, 'study-resource.pdf');
-        finalFileSize = `${formatFileSize(validatedPdf.bytes)} PDF`;
-      }
-
-      const resource = await createStudyResource({
-        title: title.trim().slice(0, 180),
-        boardCode: typeof boardCode === 'string' && boardCode.trim() ? boardCode.trim().slice(0, 30) : 'ALL',
-        category: typeof category === 'string' && category.trim() ? category.trim().slice(0, 50) : 'Notes',
-        classLevel:
-          typeof classLevel === 'string' && classLevel.trim() ? classLevel.trim().slice(0, 40) : '12th',
-        streamName:
-          typeof streamName === 'string' && streamName.trim() ? streamName.trim().slice(0, 60) : 'General',
-        subject: typeof subject === 'string' && subject.trim() ? subject.trim().slice(0, 80) : 'General',
-        language: typeof language === 'string' && language.trim() ? language.trim().slice(0, 40) : 'English',
-        academicSession:
-          typeof academicSession === 'string' && academicSession.trim()
-            ? academicSession.trim().slice(0, 20)
-            : '2025-26',
-        description: description.trim().slice(0, 1000),
-        externalUrl: cleanUrl,
-        fileName: finalFileName,
-        fileSize: finalFileSize,
-        pdfContent: finalPdfBase64,
-        createdByEmail: req.user?.email || 'admin',
-      });
-
-      res.status(201).json({ resource });
-    } catch (error: any) {
-      res.status(400).json({ error: error.message || 'Failed to publish study resource' });
-    }
-  });
-
-  app.put('/api/admin/resources/:id', requireAdmin, async (req: AuthRequest, res) => {
-    try {
-      const id = Number(req.params.id);
-      if (!Number.isInteger(id) || id <= 0) {
-        return res.status(400).json({ error: 'Invalid resource ID.' });
-      }
-      const {
-        title,
-        boardCode,
-        category,
-        classLevel,
-        streamName,
-        subject,
-        language,
-        academicSession,
-        description,
-        externalUrl,
-      } = req.body || {};
-
-      if (typeof title !== 'string' || title.trim().length < 3) {
-        return res.status(400).json({ error: 'Resource title must be at least 3 characters.' });
-      }
-      const cleanUrl = sanitizeHttpUrl(externalUrl);
-      if (typeof externalUrl === 'string' && externalUrl.trim() && !cleanUrl) {
-        return res.status(400).json({ error: 'External URL must begin with https:// or http://' });
-      }
-
-      const updated = await updateStudyResource(id, {
-        title: title.trim().slice(0, 180),
-        ...(typeof boardCode === 'string' ? { boardCode: boardCode.slice(0, 30) } : {}),
-        ...(typeof category === 'string' ? { category: category.slice(0, 50) } : {}),
-        ...(typeof classLevel === 'string' ? { classLevel: classLevel.slice(0, 40) } : {}),
-        ...(typeof streamName === 'string' ? { streamName: streamName.slice(0, 60) } : {}),
-        ...(typeof subject === 'string' ? { subject: subject.slice(0, 80) } : {}),
-        ...(typeof language === 'string' ? { language: language.slice(0, 40) } : {}),
-        ...(typeof academicSession === 'string' ? { academicSession: academicSession.slice(0, 20) } : {}),
-        ...(typeof description === 'string' ? { description: description.trim().slice(0, 1000) } : {}),
-        ...(typeof externalUrl === 'string' ? { externalUrl: cleanUrl } : {}),
-      });
-
-      if (!updated) return res.status(404).json({ error: 'Study resource not found.' });
-      res.json({ resource: updated });
-    } catch (error: any) {
-      res.status(400).json({ error: error.message || 'Failed to update study resource' });
-    }
-  });
-
-  app.delete('/api/admin/resources/:id', requireAdmin, async (req: AuthRequest, res) => {
-    try {
-      const id = Number(req.params.id);
-      if (!Number.isInteger(id) || id <= 0) {
-        return res.status(400).json({ error: 'Invalid resource ID.' });
-      }
-      const ok = await deleteStudyResource(id);
-      if (!ok) return res.status(404).json({ error: 'Resource not found.' });
-      res.json({ ok: true });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message || 'Failed to delete study resource' });
-    }
-  });
-
-  // =========================================================
-  // Admin Syllabus CRUD Routes
-  // =========================================================
-  app.post('/api/admin/syllabus', requireAdmin, async (req: AuthRequest, res) => {
-    try {
-      const {
-        boardCode,
-        classLevel,
-        streamName,
-        subjectName,
-        subjectCode,
-        academicSession,
-        revisionYear,
-        chapters,
-        practicalSyllabus,
-        curriculumPdfUrl,
-        officialWebsite,
-      } = req.body || {};
-
-      if (typeof subjectName !== 'string' || subjectName.trim().length < 2) {
-        return res.status(400).json({ error: 'Subject name is required.' });
-      }
-      const cleanPdfUrl = sanitizeHttpUrl(curriculumPdfUrl);
-      if (typeof curriculumPdfUrl === 'string' && curriculumPdfUrl.trim() && !cleanPdfUrl) {
-        return res.status(400).json({ error: 'Curriculum PDF URL must start with https:// or http://' });
-      }
-      const cleanOfficialUrl = sanitizeHttpUrl(officialWebsite);
-      if (typeof officialWebsite === 'string' && officialWebsite.trim() && !cleanOfficialUrl) {
-        return res.status(400).json({ error: 'Official Website URL must start with https:// or http://' });
-      }
-
-      const chaptersArray = Array.isArray(chapters) ? chapters : [];
-      const created = await createSyllabusEntry({
-        boardCode: typeof boardCode === 'string' && boardCode ? boardCode.slice(0, 30) : 'CBSE',
-        classLevel: typeof classLevel === 'string' && classLevel ? classLevel.slice(0, 30) : '10th',
-        streamName: typeof streamName === 'string' && streamName ? streamName.slice(0, 60) : 'General',
-        subjectName: subjectName.trim().slice(0, 120),
-        subjectCode: typeof subjectCode === 'string' ? subjectCode.trim().slice(0, 30) : '',
-        academicSession: typeof academicSession === 'string' && academicSession ? academicSession.slice(0, 20) : '2025-26',
-        revisionYear: Number.isInteger(Number(revisionYear)) ? Number(revisionYear) : 2025,
-        chaptersJson: JSON.stringify(chaptersArray),
-        practicalSyllabus: typeof practicalSyllabus === 'string' ? practicalSyllabus.trim().slice(0, 1000) : '',
-        curriculumPdfUrl: cleanPdfUrl,
-        officialWebsite: cleanOfficialUrl || 'https://cbseacademic.nic.in/',
-        createdByEmail: req.user?.email || 'admin',
-      });
-
-      res.status(201).json({ syllabus: created });
-    } catch (error: any) {
-      res.status(400).json({ error: error.message || 'Failed to publish syllabus entry' });
-    }
-  });
-
-  app.put('/api/admin/syllabus/:id', requireAdmin, async (req: AuthRequest, res) => {
-    try {
-      const id = Number(req.params.id);
-      if (!Number.isInteger(id) || id <= 0) {
-        return res.status(400).json({ error: 'Invalid syllabus ID.' });
-      }
-      const {
-        boardCode,
-        classLevel,
-        streamName,
-        subjectName,
-        subjectCode,
-        academicSession,
-        revisionYear,
-        chapters,
-        practicalSyllabus,
-        curriculumPdfUrl,
-        officialWebsite,
-      } = req.body || {};
-
-      const cleanPdfUrl = sanitizeHttpUrl(curriculumPdfUrl);
-      if (typeof curriculumPdfUrl === 'string' && curriculumPdfUrl.trim() && !cleanPdfUrl) {
-        return res.status(400).json({ error: 'Curriculum PDF URL must start with https:// or http://' });
-      }
-      const cleanOfficialUrl = sanitizeHttpUrl(officialWebsite);
-      if (typeof officialWebsite === 'string' && officialWebsite.trim() && !cleanOfficialUrl) {
-        return res.status(400).json({ error: 'Official Website URL must start with https:// or http://' });
-      }
-
-      const updated = await updateSyllabusEntry(id, {
-        ...(typeof boardCode === 'string' ? { boardCode: boardCode.slice(0, 30) } : {}),
-        ...(typeof classLevel === 'string' ? { classLevel: classLevel.slice(0, 30) } : {}),
-        ...(typeof streamName === 'string' ? { streamName: streamName.slice(0, 60) } : {}),
-        ...(typeof subjectName === 'string' && subjectName.trim()
-          ? { subjectName: subjectName.trim().slice(0, 120) }
-          : {}),
-        ...(typeof subjectCode === 'string' ? { subjectCode: subjectCode.trim().slice(0, 30) } : {}),
-        ...(typeof academicSession === 'string' ? { academicSession: academicSession.slice(0, 20) } : {}),
-        ...(Number.isInteger(Number(revisionYear)) ? { revisionYear: Number(revisionYear) } : {}),
-        ...(Array.isArray(chapters) ? { chaptersJson: JSON.stringify(chapters) } : {}),
-        ...(typeof practicalSyllabus === 'string'
-          ? { practicalSyllabus: practicalSyllabus.trim().slice(0, 1000) }
-          : {}),
-        ...(typeof curriculumPdfUrl === 'string' ? { curriculumPdfUrl: cleanPdfUrl } : {}),
-        ...(typeof officialWebsite === 'string' ? { officialWebsite: cleanOfficialUrl } : {}),
-      });
-
-      if (!updated) return res.status(404).json({ error: 'Syllabus entry not found.' });
-      res.json({ syllabus: updated });
-    } catch (error: any) {
-      res.status(400).json({ error: error.message || 'Failed to update syllabus entry' });
-    }
-  });
-
-  app.delete('/api/admin/syllabus/:id', requireAdmin, async (req: AuthRequest, res) => {
-    try {
-      const id = Number(req.params.id);
-      if (!Number.isInteger(id) || id <= 0) {
-        return res.status(400).json({ error: 'Invalid syllabus ID.' });
-      }
-      const ok = await deleteSyllabusEntry(id);
-      if (!ok) return res.status(404).json({ error: 'Syllabus entry not found.' });
-      res.json({ ok: true });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message || 'Failed to delete syllabus entry' });
-    }
-  });
-
-  // =========================================================
-  // Admin Quizzes CRUD Routes
-  // =========================================================
-  app.post('/api/admin/quizzes', requireAdmin, async (req: AuthRequest, res) => {
-    try {
-      const {
-        boardCode,
-        classLevel,
-        streamName,
-        subjectName,
-        chapterName,
-        title,
-        description,
-        difficulty,
-        durationMinutes,
-        questions,
-      } = req.body || {};
-
-      if (typeof title !== 'string' || title.trim().length < 3) {
-        return res.status(400).json({ error: 'Quiz title must be at least 3 characters.' });
-      }
-      if (!Array.isArray(questions) || questions.length === 0) {
-        return res.status(400).json({ error: 'Include at least 1 valid MCQ question.' });
-      }
-
-      const created = await createCustomQuiz({
-        boardCode: typeof boardCode === 'string' && boardCode ? boardCode.slice(0, 30) : 'CBSE',
-        classLevel: typeof classLevel === 'string' && classLevel ? classLevel.slice(0, 30) : '10th',
-        streamName: typeof streamName === 'string' && streamName ? streamName.slice(0, 60) : 'General',
-        subjectName: typeof subjectName === 'string' && subjectName ? subjectName.slice(0, 80) : 'Mathematics',
-        chapterName: typeof chapterName === 'string' && chapterName ? chapterName.slice(0, 120) : 'Full Syllabus',
-        title: title.trim().slice(0, 180),
-        description: typeof description === 'string' ? description.trim().slice(0, 500) : '',
-        sourceType: 'Admin Curated',
-        difficulty: typeof difficulty === 'string' ? difficulty.slice(0, 30) : 'Standard',
-        durationMinutes: Math.max(5, Math.min(180, Number(durationMinutes) || 15)),
-        questionsJson: JSON.stringify(questions),
-        createdByEmail: req.user?.email || 'admin',
-      });
-
-      res.status(201).json({ quiz: created });
-    } catch (error: any) {
-      res.status(400).json({ error: error.message || 'Failed to publish quiz' });
-    }
-  });
-
-  app.put('/api/admin/quizzes/:id', requireAdmin, async (req: AuthRequest, res) => {
-    try {
-      const id = Number(req.params.id);
-      if (!Number.isInteger(id) || id <= 0) {
-        return res.status(400).json({ error: 'Invalid quiz ID.' });
-      }
-      const {
-        boardCode,
-        classLevel,
-        streamName,
-        subjectName,
-        chapterName,
-        title,
-        description,
-        difficulty,
-        durationMinutes,
-        questions,
-      } = req.body || {};
-
-      const updated = await updateCustomQuiz(id, {
-        ...(typeof boardCode === 'string' ? { boardCode: boardCode.slice(0, 30) } : {}),
-        ...(typeof classLevel === 'string' ? { classLevel: classLevel.slice(0, 30) } : {}),
-        ...(typeof streamName === 'string' ? { streamName: streamName.slice(0, 60) } : {}),
-        ...(typeof subjectName === 'string' ? { subjectName: subjectName.slice(0, 80) } : {}),
-        ...(typeof chapterName === 'string' ? { chapterName: chapterName.slice(0, 120) } : {}),
-        ...(typeof title === 'string' && title.trim() ? { title: title.trim().slice(0, 180) } : {}),
-        ...(typeof description === 'string' ? { description: description.trim().slice(0, 500) } : {}),
-        ...(typeof difficulty === 'string' ? { difficulty: difficulty.slice(0, 30) } : {}),
-        ...(Number.isInteger(Number(durationMinutes))
-          ? { durationMinutes: Math.max(5, Math.min(180, Number(durationMinutes))) }
-          : {}),
-        ...(Array.isArray(questions) && questions.length > 0
-          ? { questionsJson: JSON.stringify(questions) }
-          : {}),
-      });
-
-      if (!updated) return res.status(404).json({ error: 'Quiz not found.' });
-      res.json({ quiz: updated });
-    } catch (error: any) {
-      res.status(400).json({ error: error.message || 'Failed to update quiz' });
-    }
-  });
-
-  app.delete('/api/admin/quizzes/:id', requireAdmin, async (req: AuthRequest, res) => {
-    try {
-      const id = Number(req.params.id);
-      if (!Number.isInteger(id) || id <= 0) {
-        return res.status(400).json({ error: 'Invalid quiz ID.' });
-      }
-      const ok = await deleteCustomQuiz(id);
-      if (!ok) return res.status(404).json({ error: 'Quiz not found.' });
-      res.json({ ok: true });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message || 'Failed to delete quiz' });
-    }
-  });
-
-  app.post('/api/admin/platform-info', requireAdmin, async (req: AuthRequest, res) => {
-    try {
-      const {
-        itemType,
-        title,
-        subtitle,
-        category,
-        locationOrProvider,
-        highlightMetric,
-        eligibilityOrCourses,
-        officialUrl,
-      } = req.body || {};
-
-      const allowedTypes = new Set(['scholarship', 'college', 'announcement']);
-      if (!allowedTypes.has(itemType) || typeof title !== 'string' || title.trim().length < 3) {
-        return res.status(400).json({ error: 'Valid item type and title are required.' });
-      }
-
-      const cleanUrl = sanitizeHttpUrl(officialUrl);
-      if (typeof officialUrl === 'string' && officialUrl.trim() && !cleanUrl) {
-        return res.status(400).json({ error: 'Official link must start with https:// or http://' });
-      }
-
-      const item = await createPlatformItem({
-        itemType,
-        title: title.trim().slice(0, 180),
-        subtitle: typeof subtitle === 'string' ? subtitle.trim().slice(0, 200) : '',
-        category: typeof category === 'string' ? category.trim().slice(0, 80) : '',
-        locationOrProvider:
-          typeof locationOrProvider === 'string' ? locationOrProvider.trim().slice(0, 140) : '',
-        highlightMetric:
-          typeof highlightMetric === 'string' ? highlightMetric.trim().slice(0, 140) : '',
-        eligibilityOrCourses:
-          typeof eligibilityOrCourses === 'string' ? eligibilityOrCourses.trim().slice(0, 500) : '',
-        officialUrl: cleanUrl,
-        createdByEmail: req.user?.email || 'admin',
-      });
-
-      res.status(201).json({ item });
-    } catch (error: any) {
-      res.status(400).json({ error: error.message || 'Failed to publish platform item' });
-    }
-  });
-
-  app.delete('/api/admin/platform-info/:id', requireAdmin, async (req: AuthRequest, res) => {
-    try {
-      const id = Number(req.params.id);
-      if (!Number.isInteger(id) || id <= 0) {
-        return res.status(400).json({ error: 'Invalid item ID.' });
-      }
-      const ok = await deletePlatformItem(id);
-      if (!ok) return res.status(404).json({ error: 'Platform item not found.' });
-      res.json({ ok: true });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message || 'Failed to delete platform item' });
-    }
-  });
-
-  app.patch('/api/admin/users/:id/role', requireAdmin, async (req: AuthRequest, res) => {
-    try {
-      const targetUserId = Number(req.params.id);
-      const { role } = req.body || {};
-      if (!Number.isInteger(targetUserId) || targetUserId <= 0 || (role !== 'student' && role !== 'admin')) {
-        return res.status(400).json({ error: 'Invalid user ID or role.' });
-      }
-
-      const overview = await getAdminOverviewStats();
-      const target = overview.users.find((u) => u.id === targetUserId);
-      if (!target) {
-        return res.status(404).json({ error: 'User not found.' });
-      }
-      if (isPrimaryAdminEmail(target.email) && role !== 'admin') {
-        return res.status(400).json({ error: 'Primary platform administrator role cannot be revoked.' });
-      }
-
-      const updated = await updateUserRole(targetUserId, role);
-      res.json({ user: updated });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message || 'Failed to update user role' });
-    }
-  });
-
+  // Serve Vite in dev or static dist in production
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -1913,15 +1046,15 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+      res.sendFile(path.join(distPath, 'index.html'));
     });
   }
 
   app.listen(port, '0.0.0.0', () => {
-    console.log(`Server listening on http://0.0.0.0:${port}`);
+    console.log(`SKILLPRO AI server running at http://localhost:${port}`);
   });
 }
 
